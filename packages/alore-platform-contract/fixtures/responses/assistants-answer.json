@@ -1,0 +1,14 @@
+{
+  "schema": "assistants-answer-extension.schema.json",
+  "valid": true,
+  "instance": {
+    "calls": {
+      "answer": 1,
+      "retry": 0,
+      "regen": 0,
+      "repair": 1,
+      "final": 1
+    },
+    "evidence_file_ids": ["file_1"]
+  }
+}

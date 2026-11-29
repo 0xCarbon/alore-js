@@ -337,6 +337,17 @@ test('multipart uploads: wrong size, wrong md5, foreign part, cancel and expiry 
     body: { part_ids: ['part-x'] },
   });
   assertProblem(foreign, 'completeUpload', 400, 'invalid_request');
+  const duplicate = await call(baseURL, 'POST', `${path}/complete`, {
+    body: { part_ids: [ids[0], ids[0]] },
+  });
+  assertProblem(duplicate, 'completeUpload', 400, 'invalid_request');
+  assert.match(duplicate.json.detail, /duplicate/i);
+
+  const inspected = await call(baseURL, 'GET', path);
+  assert.equal(inspected.status, 200);
+  model.assertResponse('alore_get_uploads_upload_id', 200, inspected.json);
+  assert.equal(inspected.json.received_parts.length, 2);
+  assert.equal(inspected.json.received_parts[0].part_number, 1);
 
   const cancelled = await call(baseURL, 'POST', `${path}/cancel`);
   model.assertResponse('cancelUpload', 200, cancelled.json);
@@ -654,4 +665,35 @@ test('two runs over chat, files, uploads and vector stores give byte-identical o
   const b = await transcript();
   assert.equal(a, b);
   assert.ok(a.length > 2000);
+});
+
+test('X-Alore-Require-Features fails closed with 501 feature_unsupported and echoes contract headers', async () => {
+  const { baseURL, fake } = await started({ features: ['files.status'] });
+  const file = fake.seedFile({ filename: 'doc.txt', status: 'ready' });
+  const okRes = await call(baseURL, 'GET', `/files/${file.id}/text`, {
+    headers: { 'x-alore-require-features': 'files.status@1' },
+  });
+  assert.equal(okRes.status, 200);
+  assert.equal(okRes.json.object, 'file.text');
+  assert.equal(okRes.headers.get('alore-contract'), model.version);
+  assert.ok(okRes.headers.get('alore-features-etag'));
+
+  const pagesRes = await call(baseURL, 'GET', `/files/${file.id}/pages`);
+  assert.equal(pagesRes.status, 200);
+  assert.equal(pagesRes.json.pages[0].page_index, 0);
+
+  const rejected = await call(baseURL, 'GET', `/files/${file.id}/text`, {
+    headers: { 'x-alore-require-features': 'responses.read_only@1' },
+  });
+  const body = assertProblem(rejected, 'alore_get_files_file_id_text', 501, 'not_implemented');
+  assert.equal(body.error.code, 'feature_unsupported');
+
+  const badFromUrl = await call(baseURL, 'POST', '/files/from_url', {
+    body: {
+      url: 'https://storage.example.invalid/a.pdf',
+      sha256: 'a'.repeat(64),
+      filename: 'a.pdf',
+    },
+  });
+  assertProblem(badFromUrl, 'alore_post_files_from_url', 400, 'invalid_request');
 });

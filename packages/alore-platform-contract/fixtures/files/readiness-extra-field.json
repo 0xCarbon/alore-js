@@ -1,0 +1,15 @@
+{
+  "schema": "file-readiness.schema.json",
+  "valid": false,
+  "description": "Closed readiness projection rejects undeclared sha256 or private fields.",
+  "instance": {
+    "status": "ready",
+    "capabilities": {
+      "text": true,
+      "pages": true,
+      "search": true,
+      "transcript": false
+    },
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+}

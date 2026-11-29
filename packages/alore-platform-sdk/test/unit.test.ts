@@ -48,7 +48,7 @@ const contract = loadFakeContract();
 
 // ---------------------------------------------------------------- tenancy & compile-time guard
 
-test('buildTenancyHeaders maps orgRef, subjectRef -> X-USER-ID, dataClass and grant', () => {
+test('buildTenancyHeaders maps orgRef, subjectRef -> X-Alore-Subject + X-USER-ID compat, dataClass and grant', () => {
   const full = buildTenancyHeaders({
     orgRef: 'org-123',
     subjectRef: 'user-456',
@@ -57,11 +57,11 @@ test('buildTenancyHeaders maps orgRef, subjectRef -> X-USER-ID, dataClass and gr
   });
   assert.deepEqual(full, {
     'X-Alore-Org': 'org-123',
+    'X-Alore-Subject': 'user-456',
     'X-USER-ID': 'user-456',
     'X-Alore-Data-Class': 'customer',
     'X-Alore-Grant': 'signed.grant.token',
   });
-  assert.equal('X-Alore-Subject' in full, false);
 
   const crawler = buildTenancyHeaders({
     orgRef: null,
@@ -72,6 +72,7 @@ test('buildTenancyHeaders maps orgRef, subjectRef -> X-USER-ID, dataClass and gr
     'X-Alore-Data-Class': 'public',
   });
   assert.equal('X-Alore-Org' in crawler, false);
+  assert.equal('X-Alore-Subject' in crawler, false);
   assert.equal('X-USER-ID' in crawler, false);
   assert.equal('X-Alore-Grant' in crawler, false);
 });
@@ -226,10 +227,11 @@ test('compareSemver follows SemVer 2.0 prerelease precedence', () => {
   }
 });
 
-test('assertCompatibleContract allows >= minContract and rejects older or breaking major', () => {
+test('assertCompatibleContract enforces minContract, 0.minor upper bound, and major compatibility', () => {
   assert.doesNotThrow(() => assertCompatibleContract('0.1.0-alpha.0', '0.1.0-alpha.0'));
   assert.doesNotThrow(() => assertCompatibleContract('0.1.0-alpha.3', '0.1.0-alpha.0'));
-  assert.doesNotThrow(() => assertCompatibleContract('0.2.0', '0.1.0-alpha.0'));
+  assert.doesNotThrow(() => assertCompatibleContract('0.1.5', '0.1.0-alpha.0'));
+  assert.doesNotThrow(() => assertCompatibleContract('0.2.0', '0.1.0-alpha.0', '0.2.0'));
   assert.doesNotThrow(() => assertCompatibleContract('1.3.0', '1.2.0'));
 
   assert.throws(
@@ -238,6 +240,15 @@ test('assertCompatibleContract allows >= minContract and rejects older or breaki
   );
   assert.throws(
     () => assertCompatibleContract('0.1.0-alpha.0', '0.1.0'),
+    AloreContractVersionError,
+  );
+  // 0.x breaking minor bump must be rejected when no explicit maxContract is provided
+  assert.throws(
+    () => assertCompatibleContract('0.2.0', '0.1.0-alpha.0'),
+    AloreContractVersionError,
+  );
+  assert.throws(
+    () => assertCompatibleContract('1.0.0', '0.1.0-alpha.1'),
     AloreContractVersionError,
   );
   assert.throws(() => assertCompatibleContract('2.0.0', '1.0.0'), AloreContractVersionError);
@@ -602,6 +613,7 @@ test('defaultHeaders and per-request headers cannot spoof or override tenancy he
   const delegatedReq = stub.requests[1]!;
   assert.equal(delegatedReq.headers['x-alore-org'], 'org-real');
   assert.equal(delegatedReq.headers['x-org-id'], undefined);
+  assert.equal(delegatedReq.headers['x-alore-subject'], 'user-real');
   assert.equal(delegatedReq.headers['x-user-id'], 'user-real');
   assert.equal(delegatedReq.headers['x-alore-data-class'], 'customer');
   assert.equal(delegatedReq.headers['x-trace-id'], 'trace-1');

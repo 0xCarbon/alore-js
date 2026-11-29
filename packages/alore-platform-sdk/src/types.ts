@@ -1,5 +1,7 @@
 import type OpenAI from 'openai';
 
+import { utf8ByteLength } from './crypto.js';
+
 export const DATA_CLASSES = ['customer', 'public', 'synthetic'] as const;
 export type DataClass = (typeof DATA_CLASSES)[number];
 
@@ -12,6 +14,12 @@ export const DATA_SOURCES = [
   'support',
 ] as const;
 export type DataSource = (typeof DATA_SOURCES)[number];
+
+/** Maximum accepted UTF-8 byte length for `orgRef` and `subjectRef` (Rust `tenancy.rs::MAX_REF_LEN`). */
+export const MAX_TENANCY_REF_BYTES = 128;
+
+/** Maximum accepted UTF-8 byte length for `grant` (Rust `tenancy.rs::MAX_GRANT_LEN`). */
+export const MAX_TENANCY_GRANT_BYTES = 8192;
 
 /**
  * Derive the C7 admission data class from a closed source type.
@@ -36,10 +44,12 @@ export function deriveDataClass(source: DataSource): DataClass {
   }
 }
 
+export type SubjectHeaderMode = 'both' | 'alore' | 'legacy';
+
 export interface TenancyContext {
-  /** Registered organization reference, or `null` for clients without org refs (such as crawlers). */
+  /** Registered organization reference (`<= 128` UTF-8 bytes), or `null` for clients without org refs. */
   orgRef: string | null;
-  /** Acting user reference (sent via `X-USER-ID`), or `null` when system-initiated. */
+  /** Acting user reference (`<= 128` UTF-8 bytes), or `null` when system-initiated. */
   subjectRef: string | null;
   /** C7 admission data class (`customer` | `public` | `synthetic`). */
   dataClass: DataClass;
@@ -54,14 +64,23 @@ export interface AloreClientConfig {
   baseURL: string;
   /** Static client key. */
   apiKey: string;
-  /** Minimum contract semver the caller requires (checked against `GET /meta`). */
+  /** Minimum contract semver the caller requires (checked against `GET /meta` and `Alore-Contract`). */
   minContract: string;
+  /** Optional explicit upper contract semver bound (overrides default `0.minor` / major bound). */
+  maxContract?: string;
   /**
    * Authentication header mode:
-   * - `'bearer'` (default): sends `Authorization: Bearer <apiKey>` (OpenAI-compatible; requires INC-120 on Alore).
-   * - `'api-key'`: sends `X-API-KEY: <apiKey>` and omits `Authorization` (transition mode for legacy middleware).
+   * - `'bearer'` (default): sends `Authorization: Bearer <apiKey>`.
+   * - `'api-key'` (deprecated transition mode): sends `X-API-KEY: <apiKey>` and omits `Authorization`.
    */
   authMode?: AloreAuthMode;
+  /**
+   * Which subject header(s) to emit when `tenancy.subjectRef` is non-null.
+   * Defaults to `'both'` (`X-Alore-Subject` + legacy `X-USER-ID` transition compat).
+   */
+  subjectHeaderMode?: SubjectHeaderMode;
+  /** Per-client `/meta` cache TTL in milliseconds (default: 60_000 ms). */
+  metaCacheTtlMs?: number;
   timeout?: number;
   maxRetries?: number;
   defaultHeaders?: Record<string, string | null | undefined>;
@@ -80,14 +99,103 @@ export const ALORE_FILE_STATUSES = [
   'deleted',
 ] as const;
 export type AloreFileStatusValue = (typeof ALORE_FILE_STATUSES)[number];
+export type AloreFileStatusOrUnknown = AloreFileStatusValue | 'unknown';
+
+export type AloreFileErrorCode = 'unsupported_media_type' | 'payload_too_large' | 'unreadable';
+
+export interface AloreFileCapabilities {
+  text: boolean;
+  pages: boolean;
+  search: boolean;
+  transcript: boolean;
+}
 
 export interface AloreFileExtension {
-  status: AloreFileStatusValue;
+  status: AloreFileStatusOrUnknown;
+}
+
+export interface AloreWireFileExtension {
+  status?: string;
+  capabilities?: Partial<AloreFileCapabilities>;
+  page_count?: number;
+  sha256?: string;
+  error_code?: AloreFileErrorCode | string;
+  revision?: number;
 }
 
 export type AloreFileObject = OpenAI.Files.FileObject & {
-  x_alore?: AloreFileExtension;
+  x_alore?: AloreWireFileExtension;
 };
+
+export interface FileTextResponse {
+  id: string;
+  object: 'file.text';
+  status: AloreFileStatusOrUnknown;
+  text: string;
+  page_count?: number;
+  /** Legacy v1 digest; deprecated in negotiated profiles. */
+  sha256?: string;
+}
+
+export interface FilePageEntry {
+  layout_id: string;
+  /** Zero-based page index within the file layout (distinct from 1-based citation `pages[]`). */
+  page_index: number;
+  text: string;
+  spans: Record<string, unknown>[];
+}
+
+export interface FilePagesResponse {
+  id: string;
+  object: 'file.pages';
+  status: AloreFileStatusOrUnknown;
+  layout_id?: string;
+  page_count: number;
+  has_more?: boolean;
+  next_cursor?: string | null;
+  pages: FilePageEntry[];
+}
+
+export interface FilePagesQuery {
+  limit?: number;
+  after?: string;
+}
+
+export type VectorStoreFileMembershipStatus = 'indexing' | 'completed' | 'failed' | 'not_attached';
+
+export interface FileReadinessMembership {
+  vectorStoreId: string;
+  status: VectorStoreFileMembershipStatus;
+  generation?: number;
+  indexedPages?: number;
+  totalPages?: number;
+}
+
+export interface FileReadiness {
+  fileId: string;
+  status: AloreFileStatusOrUnknown;
+  capabilities: AloreFileCapabilities | null;
+  pageCount?: number;
+  errorCode?: string;
+  revision?: number;
+  membership?: FileReadinessMembership;
+}
+
+export interface FileWaitForPollStrategy {
+  initialDelayMs?: number;
+  maxDelayMs?: number;
+  factor?: number;
+}
+
+export interface FileWaitForOptions {
+  target: 'text_ready' | 'ready' | 'search_ready';
+  /** Required when `target === 'search_ready'`. */
+  vectorStoreId?: string;
+  signal?: AbortSignal;
+  timeoutMs: number;
+  pollStrategy?: FileWaitForPollStrategy;
+  onUpdate?: (readiness: FileReadiness) => void;
+}
 
 export interface AloreMeta {
   contract: string;
@@ -129,6 +237,10 @@ export const ALORE_EVENT_TYPES = [
   'file.ready',
   'file.failed',
   'file.deleted',
+  'vector_store.file.indexing',
+  'vector_store.file.completed',
+  'vector_store.file.failed',
+  /** @deprecated Use `vector_store.file.completed`. */
   'vector_store.file_ready',
   'job.progress',
   'job.completed',
@@ -156,6 +268,10 @@ export interface AloreEvent<TData extends Record<string, unknown> = Record<strin
   subject: AloreEventSubject;
   seq: number;
   data: TData;
+  /** Present only under `envelopeProfile: 'rust-v1'`. */
+  schema?: string;
+  /** Present only under `envelopeProfile: 'rust-v1'`. */
+  generation?: number;
 }
 
 export interface AloreRequestOptions {
@@ -163,14 +279,25 @@ export interface AloreRequestOptions {
   signal?: AbortSignal;
   timeout?: number;
   maxRetries?: number;
+  /** Zero-RTT fail-closed capability preconditions sent in `X-Alore-Require-Features`. */
+  requireFeatures?: readonly string[];
 }
 
 export interface AloreWriteOptions extends AloreRequestOptions {
   idempotencyKey?: string;
 }
 
+export interface FileFromUrlOptions extends AloreWriteOptions {
+  /**
+   * Explicitly opt into automatic retries ONLY when targeting a server known to enforce
+   * ownership-safe `Idempotency-Key` header replay on `POST /files/from_url`.
+   * Defaults to `false` (retries disabled to prevent duplicate files on legacy Rust).
+   */
+  allowLegacyRetry?: boolean;
+}
+
 export interface AloreMetaOptions extends AloreRequestOptions {
-  /** Force a fresh `GET /meta` call instead of returning the per-process cached result. */
+  /** Force a fresh `GET /meta` call instead of returning the per-client cached result. */
   refresh?: boolean;
 }
 
@@ -178,7 +305,10 @@ export interface FileFromUrlRequest {
   url: string;
   sha256: string;
   filename: string;
+  mime_type: string;
+  bytes: number;
   purpose?: string;
+  idempotency_key?: string;
 }
 
 export interface FileRegisterRequest {
@@ -186,6 +316,91 @@ export interface FileRegisterRequest {
   sha256: string;
   filename: string;
   purpose?: string;
+}
+
+export interface RangeUploadSource {
+  kind: 'range';
+  size: number;
+  filename?: string;
+  mimeType?: string;
+  slice(
+    start: number,
+    end: number,
+  ): Blob | Uint8Array | ReadableStream<Uint8Array> | Promise<Uint8Array | Blob>;
+}
+
+export interface StreamUploadSource {
+  kind: 'stream';
+  stream: ReadableStream<Uint8Array>;
+  size?: number;
+  filename?: string;
+  mimeType?: string;
+}
+
+export type UploadSource = Blob | Uint8Array | RangeUploadSource | StreamUploadSource;
+
+export interface UploadReceivedPart {
+  part_id: string;
+  part_number: number;
+  bytes: number;
+  sha256?: string;
+}
+
+export interface UploadSession {
+  id: string;
+  object: 'upload';
+  bytes: number;
+  created_at: number;
+  expires_at: number;
+  filename: string;
+  purpose: string;
+  mime_type?: string;
+  status: 'pending' | 'completed' | 'cancelled' | 'expired';
+  file_id?: string;
+  file?: AloreFileObject | null;
+  received_parts?: UploadReceivedPart[];
+  x_alore?: {
+    upload_token?: string;
+    part_size_bytes?: number;
+    max_part_bytes?: number;
+  };
+}
+
+export interface ResumableUploadOptions {
+  filename: string;
+  mimeType: string;
+  purpose?: 'assistants' | 'batch' | 'fine-tune' | 'vision' | 'user_data' | 'evals';
+  /** Existing upload ID to inspect and resume via `GET /uploads/{id}`. */
+  uploadId?: string;
+  /** Default: 8 MiB (`8_388_608` bytes). */
+  partSizeBytes?: number;
+  /** Default: 4 concurrent part uploads (bounded 1..8, adaptive AIMD backoff on 429/503). */
+  concurrency?: number;
+  /** Optional `Idempotency-Key` for create/complete operations. */
+  idempotencyKey?: string;
+  /** Optional abort signal (interrupts local I/O only; call `cancel()` for remote abort). */
+  signal?: AbortSignal;
+  /** Optional one-use create grant redeemed on `POST /uploads` for `x_alore.upload_token`. */
+  createGrant?: string;
+  /** Optional upload-token refresh callback invoked when an upload-scoped credential expires. */
+  refreshUploadToken?: (uploadId: string) => Promise<string>;
+  /** Optional progress callback. */
+  onProgress?: (progress: {
+    uploadId: string;
+    uploadedBytes: number;
+    totalBytes: number;
+    completedParts: number;
+    totalParts: number;
+  }) => void;
+}
+
+export interface ResumableUploadHandle {
+  readonly uploadIdPromise: Promise<string>;
+  readonly result: Promise<{ uploadId: string; fileId: string; file?: AloreFileObject }>;
+  /** Abort local transfer loop without cancelling the remote upload session. */
+  detach(): void;
+  /** Explicitly cancel the remote upload via `POST /uploads/{id}/cancel` and stop locally. */
+  cancel(): Promise<void>;
 }
 
 export interface SearchRequest {
@@ -201,6 +416,7 @@ export interface SearchRequest {
 export interface SearchHit {
   file_id: string;
   vector_store_id?: string;
+  occurrence_id?: string;
   chunk_id?: string;
   score: number;
   text: string;
@@ -210,6 +426,51 @@ export interface SearchHit {
 
 export interface SearchResponse {
   hits: SearchHit[];
+  has_more?: boolean;
+  next_page?: string | null;
+  degraded?: { semantic_unavailable?: boolean };
+  coverage?: Record<string, unknown>;
+}
+
+export interface VectorStoreSearchContentPart {
+  type: string;
+  text?: string;
+  [key: string]: unknown;
+}
+
+export interface VectorStoreSearchResultItem {
+  file_id?: string | null;
+  filename?: string;
+  vector_store_id?: string;
+  occurrence_id?: string;
+  score: number;
+  attributes?: Record<string, unknown> | null;
+  content: VectorStoreSearchContentPart[];
+}
+
+export interface VectorStoreSearchPage {
+  object: string;
+  search_query?: string | string[];
+  data: VectorStoreSearchResultItem[];
+  has_more: boolean;
+  next_page: string | null;
+  degraded?: { semantic_unavailable?: boolean; [key: string]: unknown };
+  coverage?: Record<string, unknown>;
+  generation?: number;
+}
+
+export interface VectorStoreSearchParams {
+  query: string | readonly string[];
+  max_num_results?: number;
+  filters?: Record<string, unknown>;
+  ranking_options?: Record<string, unknown>;
+  rewrite_query?: boolean;
+  after?: string;
+}
+
+export interface VectorStoreSearchPaginationOptions extends AloreRequestOptions {
+  /** Maximum number of pages to fetch before stopping (default: 100). */
+  maxPages?: number;
 }
 
 export interface OcrRequest {
@@ -311,32 +572,254 @@ export interface ForkedConversation {
   };
 }
 
-export interface ReadOnlyResponseRequest {
+// Branded storage types so `conversations.persist` rejects ephemeral responses and their IDs at compile time.
+declare const EPHEMERAL_RESPONSE_BRAND: unique symbol;
+
+export type EphemeralResponseId = string & { readonly [EPHEMERAL_RESPONSE_BRAND]: true };
+export type StoredResponseId = string & { readonly [EPHEMERAL_RESPONSE_BRAND]?: never };
+
+export interface BaseResponseRecord {
+  object?: string;
+  status?: string;
+  output?: unknown[];
+  output_text?: string;
+  [key: string]: unknown;
+}
+
+export interface EphemeralResponse extends BaseResponseRecord {
+  readonly id: EphemeralResponseId;
+  readonly store: false;
+}
+
+export interface StoredResponse extends BaseResponseRecord {
+  readonly id: StoredResponseId;
+  readonly store: true;
+}
+
+export type CanonicalIncludeValue =
+  | 'file_search_call.results'
+  | 'x_alore.receipt'
+  | 'x_alore.timing'
+  | 'x_alore.grounding_events';
+
+export interface CanonicalXAloreRequestExtension {
+  sources?: Array<{ vector_store_id?: string; file_id?: string }>;
+  context?: {
+    whole_scope?: 'auto' | 'off';
+    prewarm?: boolean;
+    images?: boolean;
+    image_budget?: number;
+  };
+  readiness?: 'strict' | 'best_effort';
+  max_wait_ms?: number;
+  verification?: Record<string, unknown>;
+  privacy?: Record<string, unknown>;
+  history?: 'read_only';
+  base_item_id?: string;
+  [key: string]: unknown;
+}
+
+export interface ReadOnlyResponseRequestBase {
   model: string;
   conversation: string;
   input?: unknown;
   baseItemId?: string;
-  store?: boolean;
   instructions?: string;
   tools?: unknown[];
+  include?: readonly CanonicalIncludeValue[];
   text?: Record<string, unknown>;
   metadata?: Record<string, string>;
-  x_alore?: Record<string, unknown>;
+  x_alore?: CanonicalXAloreRequestExtension;
+  /** Streaming is forbidden on non-streaming `responses.readOnly`; use `responses.readOnlyStream`. */
+  stream?: false;
+}
+
+export interface ReadOnlyEphemeralRequest extends ReadOnlyResponseRequestBase {
+  store?: false;
+}
+
+export interface ReadOnlyStoredRequest extends ReadOnlyResponseRequestBase {
+  store: true;
+}
+
+export type ReadOnlyResponseRequest = ReadOnlyEphemeralRequest | ReadOnlyStoredRequest;
+
+export interface ReadOnlyStreamRequest extends Omit<ReadOnlyResponseRequestBase, 'stream'> {
+  store?: boolean;
+  stream?: true;
+}
+
+export type CitationOffsetUnit = 'utf8_bytes' | 'unicode_scalars';
+
+export interface RawFileCitationAnnotation {
+  type: 'file_citation';
+  file_id?: string;
+  index?: number;
+  filename?: string;
+  x_alore?: {
+    offset_unit: CitationOffsetUnit;
+    start_index: number;
+    end_index: number;
+    pages: readonly number[];
+    file_id?: string;
+    vector_store_id?: string;
+    occurrence_id?: string;
+    layout_id?: string;
+    verification_status?: 'verified' | 'unverified' | 'failed' | 'repaired';
+  };
+}
+
+export interface CitationFileRef {
+  fileId: string;
+  vectorStoreId?: string;
+  occurrenceId?: string;
+}
+
+export type ResolveFileFn<TFile = unknown> = (ref: CitationFileRef) => TFile | undefined;
+
+export interface NormalizedCitation<TFile = unknown> {
+  fileId: string;
+  vectorStoreId?: string;
+  occurrenceId?: string;
+  layoutId?: string;
+  /** Original wire coordinate unit. */
+  offsetUnit: CitationOffsetUnit;
+  /** Original wire half-open `[wireStart, wireEnd)`. */
+  wireStart: number;
+  wireEnd: number;
+  /** Validated JS UTF-16 half-open `[utf16Start, utf16End)` on the canonical part text. */
+  utf16Start: number;
+  utf16End: number;
+  /** Exact slice of the canonical part text between `[utf16Start, utf16End)`. */
+  quotedText: string;
+  /** One-based cited page numbers (distinct from 0-based `files.pages` `page_index`). */
+  pages: readonly number[];
+  verificationStatus?: 'verified' | 'unverified' | 'failed' | 'repaired';
+  resolvedFile?: TFile;
+}
+
+export interface AssistantsAnswerCalls {
+  answer: number;
+  retry: number;
+  regen: number;
+  repair: number;
+  final: number;
+}
+
+export interface AssistantsAnswerExtension {
+  calls: AssistantsAnswerCalls;
+  evidence_file_ids?: string[];
+}
+
+export type TurnStatus =
+  | 'in_progress'
+  | 'completed'
+  | 'failed'
+  | 'incomplete'
+  | 'interrupted'
+  | 'cancelled';
+
+export interface TurnContentPartState {
+  contentIndex: number;
+  text: string;
+  annotations: RawFileCitationAnnotation[];
+}
+
+export interface TurnOutputItemState {
+  outputIndex: number;
+  itemId?: string;
+  type: string;
+  callId?: string;
+  name?: string;
+  argumentsText: string;
+  parts: Map<number, TurnContentPartState>;
+}
+
+export interface TurnState {
+  responseId?: string;
+  status: TurnStatus;
+  lastEventId?: string;
+  lastSequenceNumber?: number;
+  sequenceGapDetected: boolean;
+  items: Map<number, TurnOutputItemState>;
+  finalResponse?: Record<string, unknown>;
+  error?: unknown;
+  rawEvents: Array<{ id?: string; event?: string; data: unknown }>;
+}
+
+export interface SSEFrame {
+  id?: string;
+  event?: string;
+  data: string;
+  retry?: number;
+}
+
+export interface TurnHandle {
+  readonly events: AsyncIterable<{ id?: string; event?: string; data: unknown }>;
+  readonly state: TurnState;
+  /** Wait for the active stream to settle and return the final projected `TurnState`. */
+  done(): Promise<TurnState>;
+  /** Abort only the local HTTP/SSE reader; leaves a stored server turn running. */
+  detach(): void;
+  /** Explicitly invoke `POST /responses/{id}/cancel` (or Assistants run cancel) and abort locally. */
+  cancel(): Promise<void>;
+  /** Reconnect via `GET /responses/{id}/events?after=...` (`Last-Event-ID`) with `GET /responses/{id}` fallback. */
+  reconnect(opts?: { signal?: AbortSignal }): Promise<TurnState>;
+}
+
+export interface StreamTurnRequest {
+  model: string;
+  input?: unknown;
+  conversation?: string;
+  instructions?: string;
+  tools?: unknown[];
+  store?: boolean;
+  include?: readonly CanonicalIncludeValue[];
+  metadata?: Record<string, string>;
+  x_alore?: CanonicalXAloreRequestExtension;
   [key: string]: unknown;
 }
 
 export interface AloreClient {
-  /** Configured official `openai` SDK client for all standard OpenAI surfaces. */
+  /** Configured official `openai` SDK client (pure composition) for all standard OpenAI surfaces. */
   openai: OpenAI;
   /** Tenancy context bound to this client instance. */
   readonly tenancy: Readonly<TenancyContext>;
   files: {
     retrieve(id: string, opts?: AloreRequestOptions): Promise<AloreFileObject>;
     status(id: string, opts?: AloreRequestOptions): Promise<AloreFileExtension>;
+    readiness(
+      id: string,
+      opts?: AloreRequestOptions & { vectorStoreId?: string },
+    ): Promise<FileReadiness>;
     text(id: string, opts?: AloreRequestOptions): Promise<string>;
-    fromUrl(req: FileFromUrlRequest, opts?: AloreWriteOptions): Promise<AloreFileObject>;
+    textResponse(id: string, opts?: AloreRequestOptions): Promise<FileTextResponse>;
+    pages(
+      id: string,
+      query?: FilePagesQuery,
+      opts?: AloreRequestOptions,
+    ): Promise<FilePagesResponse>;
+    fromUrl(req: FileFromUrlRequest, opts?: FileFromUrlOptions): Promise<AloreFileObject>;
     register(req: FileRegisterRequest, opts?: AloreWriteOptions): Promise<AloreFileObject>;
     reprocess(id: string, opts?: AloreWriteOptions): Promise<AloreFileObject>;
+    waitFor(id: string, opts: FileWaitForOptions): Promise<FileReadiness>;
+    upload(source: UploadSource, opts: ResumableUploadOptions): ResumableUploadHandle;
+  };
+  uploads: {
+    inspect(uploadId: string, opts?: AloreRequestOptions): Promise<UploadSession>;
+    upload(source: UploadSource, opts: ResumableUploadOptions): ResumableUploadHandle;
+  };
+  vectorStores: {
+    searchPage(
+      vectorStoreId: string,
+      params: VectorStoreSearchParams,
+      opts?: AloreRequestOptions,
+    ): Promise<VectorStoreSearchPage>;
+    search(
+      vectorStoreId: string,
+      params: VectorStoreSearchParams,
+      opts?: VectorStoreSearchPaginationOptions,
+    ): AsyncIterable<VectorStoreSearchPage>;
   };
   search(req: SearchRequest, opts?: AloreRequestOptions): Promise<SearchResponse>;
   ocr(req: OcrRequest, opts?: AloreWriteOptions): Promise<OcrResponse>;
@@ -353,16 +836,24 @@ export interface AloreClient {
     ): Promise<ForkedConversation>;
     persist(
       convId: string,
-      responseId: string,
+      response: StoredResponse | StoredResponseId,
       opts?: { allowAdvanced?: boolean },
       reqOpts?: AloreWriteOptions,
     ): Promise<void>;
   };
   responses: {
-    readOnly<T = Record<string, unknown>>(
+    readOnly(req: ReadOnlyStoredRequest, opts?: AloreWriteOptions): Promise<StoredResponse>;
+    readOnly(req: ReadOnlyEphemeralRequest, opts?: AloreWriteOptions): Promise<EphemeralResponse>;
+    readOnly(
       req: ReadOnlyResponseRequest,
       opts?: AloreWriteOptions,
-    ): Promise<T>;
+    ): Promise<EphemeralResponse | StoredResponse>;
+    readOnlyStream(req: ReadOnlyStreamRequest, opts?: AloreWriteOptions): TurnHandle;
+    streamTurn(req: StreamTurnRequest, opts?: AloreWriteOptions): TurnHandle;
+    replayEvents(
+      responseId: string,
+      opts?: { afterEventId?: string; signal?: AbortSignal } & AloreRequestOptions,
+    ): Promise<TurnState>;
   };
   decisions: {
     create<C extends string>(
@@ -386,17 +877,28 @@ export interface AloreClient {
 
 const DATA_CLASS_SET = new Set<string>(DATA_CLASSES);
 
-function assertNonEmptyHeaderValue(name: string, value: string): void {
+function assertSingleLineHeaderValue(name: string, value: string, maxBytes?: number): void {
   if (value.trim().length === 0 || /[\r\n]/.test(value)) {
     throw new TypeError(`Invalid TenancyContext.${name}: must be a non-empty single-line string`);
+  }
+  if (maxBytes !== undefined && utf8ByteLength(value) > maxBytes) {
+    throw new TypeError(
+      `Invalid TenancyContext.${name}: exceeds maximum length of ${maxBytes} UTF-8 bytes`,
+    );
   }
 }
 
 /**
- * Validate a `TenancyContext` and build the corresponding Alore request headers.
- * `subjectRef` maps onto `X-USER-ID` (never a duplicate `X-Alore-Subject` header).
+ * Validate a `TenancyContext` (enforcing Rust's 128-byte `MAX_REF_LEN` on `orgRef` and
+ * `subjectRef`) and build the corresponding Alore request headers.
+ *
+ * By default emits both `X-Alore-Subject` and legacy `X-USER-ID` when `subjectRef` is set
+ * for seamless transition compatibility.
  */
-export function buildTenancyHeaders(tenancy: TenancyContext): Record<string, string> {
+export function buildTenancyHeaders(
+  tenancy: TenancyContext,
+  options?: { subjectHeaderMode?: SubjectHeaderMode },
+): Record<string, string> {
   if (!tenancy || typeof tenancy !== 'object') {
     throw new TypeError('TenancyContext is required');
   }
@@ -415,20 +917,26 @@ export function buildTenancyHeaders(tenancy: TenancyContext): Record<string, str
     throw new TypeError('Invalid TenancyContext.grant: expected string or undefined');
   }
 
+  const subjectMode = options?.subjectHeaderMode ?? 'both';
   const headers: Record<string, string> = {
     'X-Alore-Data-Class': tenancy.dataClass,
   };
 
   if (tenancy.orgRef !== null) {
-    assertNonEmptyHeaderValue('orgRef', tenancy.orgRef);
+    assertSingleLineHeaderValue('orgRef', tenancy.orgRef, MAX_TENANCY_REF_BYTES);
     headers['X-Alore-Org'] = tenancy.orgRef;
   }
   if (tenancy.subjectRef !== null) {
-    assertNonEmptyHeaderValue('subjectRef', tenancy.subjectRef);
-    headers['X-USER-ID'] = tenancy.subjectRef;
+    assertSingleLineHeaderValue('subjectRef', tenancy.subjectRef, MAX_TENANCY_REF_BYTES);
+    if (subjectMode === 'both' || subjectMode === 'alore') {
+      headers['X-Alore-Subject'] = tenancy.subjectRef;
+    }
+    if (subjectMode === 'both' || subjectMode === 'legacy') {
+      headers['X-USER-ID'] = tenancy.subjectRef;
+    }
   }
   if (tenancy.grant !== undefined) {
-    assertNonEmptyHeaderValue('grant', tenancy.grant);
+    assertSingleLineHeaderValue('grant', tenancy.grant, MAX_TENANCY_GRANT_BYTES);
     headers['X-Alore-Grant'] = tenancy.grant;
   }
 

@@ -40,6 +40,27 @@ tags:
   - name: x-alore
     description: Alore extension routes. Added only where the pinned upstream spec has no equivalent.
 paths:
+  /decisions:
+    post:
+      operationId: createDecision
+      summary: Create a decision
+      description: Use this endpoint to quickly answer classification or scoring questions about some input. You can ask multiple questions in one request.
+      tags:
+        - Decisions
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DecisionRequest"
+        required: true
+      responses:
+        "200":
+          description: The answers and token usage.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DecisionResponse"
+      x-status: live
   /audio/speech:
     post:
       operationId: createSpeech
@@ -4901,27 +4922,6 @@ paths:
               schema:
                 $ref: "#/components/schemas/AloreProblem"
       x-status: planned
-  /decisions:
-    post:
-      operationId: createDecision
-      summary: Create a decision
-      description: Use this endpoint to quickly answer classification or scoring questions about some input. You can ask multiple questions in one request.
-      tags:
-        - Decisions
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/DecisionRequest"
-        required: true
-      responses:
-        "200":
-          description: The answers and token usage.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/DecisionResponse"
-      x-status: planned
   /fine-tuning/jobs:
     post:
       operationId: alore_post_fine_tuning_jobs
@@ -5013,9 +5013,19 @@ paths:
       tags:
         - x-alore
       x-status: live
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AloreFileFromUrlRequest"
       responses:
         "200":
-          description: Success. The body schema is added by a later contract release.
+          description: Imported file object.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenAIFile"
         default:
           $ref: "#/components/responses/AloreProblem"
   /files/multipart/create:
@@ -5321,10 +5331,10 @@ paths:
   /files/{file_id}/text:
     get:
       operationId: alore_get_files_file_id_text
-      summary: Planned files route
+      summary: Read extracted text for a file
       tags:
         - x-alore
-      x-status: planned
+      x-status: live
       parameters:
         - name: file_id
           in: path
@@ -5332,12 +5342,54 @@ paths:
           schema:
             type: string
       responses:
+        "200":
+          description: Extracted file text response (JSON or text/plain).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AloreFileTextResponse"
+            text/plain:
+              schema:
+                type: string
+        default:
+          $ref: "#/components/responses/AloreProblem"
+  /files/{file_id}/pages:
+    get:
+      operationId: alore_get_files_file_id_pages
+      summary: Read paginated extracted pages for a file (0-based page_index)
+      tags:
+        - x-alore
+      x-status: live
+      parameters:
+        - name: file_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+        - name: after
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Paginated extracted pages with 0-based page_index.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AloreFilePagesResponse"
         default:
           $ref: "#/components/responses/AloreProblem"
   /files/{file_id}/pages/{page}:
     get:
       operationId: alore_get_files_file_id_pages_page
-      summary: Planned files route
+      summary: Planned single-page files route
       tags:
         - x-alore
       x-status: planned
@@ -5353,6 +5405,55 @@ paths:
           schema:
             type: string
       responses:
+        default:
+          $ref: "#/components/responses/AloreProblem"
+  /uploads/{upload_id}:
+    get:
+      operationId: alore_get_uploads_upload_id
+      summary: Inspect an upload session and its received parts for resume/reconciliation
+      tags:
+        - x-alore
+      x-status: planned
+      parameters:
+        - name: upload_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Authoritative upload session state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AloreUploadSession"
+        default:
+          $ref: "#/components/responses/AloreProblem"
+  /responses/{id}/events:
+    get:
+      operationId: alore_get_responses_id_events
+      summary: Replay retained SSE turn events after a Last-Event-ID cursor
+      tags:
+        - x-alore
+      x-status: planned
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: after
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Retained response SSE event stream.
+          content:
+            text/event-stream:
+              schema:
+                type: string
         default:
           $ref: "#/components/responses/AloreProblem"
   /files/register:
@@ -5462,11 +5563,13 @@ paths:
   /rerank:
     post:
       operationId: alore_post_rerank
-      summary: Planned embeddings route
+      summary: Rerank candidate passages for a query
       tags:
         - x-alore
-      x-status: planned
+      x-status: live
       responses:
+        "200":
+          description: Success. The body schema is added by a later contract release.
         default:
           $ref: "#/components/responses/AloreProblem"
   /audio/speech/with_timestamps:
@@ -5533,10 +5636,10 @@ paths:
   /decisions/{decision_id}/feedback:
     post:
       operationId: alore_post_decisions_decision_id_feedback
-      summary: Planned decisions route
+      summary: Record feedback for a decision
       tags:
         - x-alore
-      x-status: planned
+      x-status: live
       parameters:
         - name: decision_id
           in: path
@@ -5544,26 +5647,55 @@ paths:
           schema:
             type: string
       responses:
+        "200":
+          description: Success. The body schema is added by a later contract release.
         default:
           $ref: "#/components/responses/AloreProblem"
   /decisions/tasks:
     get:
       operationId: alore_get_decisions_tasks
-      summary: Planned decisions route
+      summary: List available decision tasks
       tags:
         - x-alore
-      x-status: planned
+      x-status: live
       responses:
+        "200":
+          description: Success. The body schema is added by a later contract release.
+        default:
+          $ref: "#/components/responses/AloreProblem"
+  /systemone:
+    post:
+      operationId: alore_post_systemone
+      summary: Run a SystemOne classification route
+      tags:
+        - x-alore
+      x-status: live
+      responses:
+        "200":
+          description: Success. The body schema is added by a later contract release.
         default:
           $ref: "#/components/responses/AloreProblem"
   /orgs:
     post:
       operationId: alore_post_orgs
-      summary: Planned usage route
+      summary: Register an organization reference
       tags:
         - x-alore
-      x-status: planned
+      x-status: live
       responses:
+        "200":
+          description: Success. The body schema is added by a later contract release.
+        default:
+          $ref: "#/components/responses/AloreProblem"
+    get:
+      operationId: alore_get_orgs
+      summary: List registered organization references
+      tags:
+        - x-alore
+      x-status: live
+      responses:
+        "200":
+          description: Success. The body schema is added by a later contract release.
         default:
           $ref: "#/components/responses/AloreProblem"
   /usage:
@@ -5577,12 +5709,12 @@ paths:
         default:
           $ref: "#/components/responses/AloreProblem"
   /orgs/{org_ref}:
-    delete:
-      operationId: alore_delete_orgs_org_ref
-      summary: Planned usage route
+    get:
+      operationId: alore_get_orgs_org_ref
+      summary: Retrieve a registered organization reference
       tags:
         - x-alore
-      x-status: planned
+      x-status: live
       parameters:
         - name: org_ref
           in: path
@@ -5590,6 +5722,25 @@ paths:
           schema:
             type: string
       responses:
+        "200":
+          description: Success. The body schema is added by a later contract release.
+        default:
+          $ref: "#/components/responses/AloreProblem"
+    delete:
+      operationId: alore_delete_orgs_org_ref
+      summary: Delete a registered organization reference
+      tags:
+        - x-alore
+      x-status: live
+      parameters:
+        - name: org_ref
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Success. The body schema is added by a later contract release.
         default:
           $ref: "#/components/responses/AloreProblem"
 components:
@@ -24642,6 +24793,22 @@ components:
       $ref: ../schemas/meta.schema.json
     AloreFileExtension:
       $ref: ../schemas/file-extension.schema.json
+    AloreFileFromUrlRequest:
+      $ref: ../schemas/file-from-url-request.schema.json
+    AloreFileTextResponse:
+      $ref: ../schemas/file-text-response.schema.json
+    AloreFilePagesResponse:
+      $ref: ../schemas/file-pages-response.schema.json
+    AloreFileReadiness:
+      $ref: ../schemas/file-readiness.schema.json
+    AloreUploadSession:
+      $ref: ../schemas/upload-session.schema.json
+    AloreResponseRequestExtension:
+      $ref: ../schemas/response-x-alore.schema.json
+    AloreCitationExtension:
+      $ref: ../schemas/citation-extension.schema.json
+    AloreAssistantsAnswerExtension:
+      $ref: ../schemas/assistants-answer-extension.schema.json
   responses:
     TooManyRequests:
       description: The request was rejected because a rate limit was exceeded.

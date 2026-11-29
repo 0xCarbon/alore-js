@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AloreResponseRequestExtension",
+  "description": "Canonical x_alore request extension and include values for Responses and Search.",
+  "x-alore-input": true,
+  "type": "object",
+  "properties": {
+    "include": {
+      "description": "Canonical include values; x_alore.file_search_call.receipt is rejected in favor of x_alore.receipt.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "file_search_call.results",
+          "x_alore.receipt",
+          "x_alore.timing",
+          "x_alore.grounding_events"
+        ]
+      }
+    },
+    "x_alore": {
+      "type": "object",
+      "properties": {
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "vector_store_id": { "type": "string", "minLength": 1 },
+              "file_id": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "context": {
+          "type": "object",
+          "properties": {
+            "whole_scope": { "type": "string", "enum": ["auto", "off"] },
+            "prewarm": { "type": "boolean" },
+            "images": { "type": "boolean" },
+            "image_budget": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "readiness": { "type": "string", "enum": ["strict", "best_effort"] },
+        "max_wait_ms": { "type": "integer", "minimum": 0 },
+        "verification": { "type": "object" },
+        "privacy": { "type": "object" },
+        "history": { "type": "string", "enum": ["read_only"] },
+        "base_item_id": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}

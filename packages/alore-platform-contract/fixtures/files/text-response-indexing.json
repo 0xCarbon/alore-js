@@ -1,0 +1,12 @@
+{
+  "schema": "file-text-response.schema.json",
+  "valid": true,
+  "instance": {
+    "id": "file_1",
+    "object": "file.text",
+    "status": "indexing",
+    "text": "Extracted document text.",
+    "page_count": 2,
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+}

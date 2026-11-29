@@ -1,0 +1,28 @@
+{
+  "schema": "upload-session.schema.json",
+  "valid": true,
+  "instance": {
+    "id": "upload_pending",
+    "object": "upload",
+    "bytes": 16,
+    "created_at": 1700000000,
+    "expires_at": 1700003600,
+    "filename": "brief.pdf",
+    "purpose": "assistants",
+    "mime_type": "application/pdf",
+    "status": "pending",
+    "received_parts": [
+      {
+        "part_id": "part_1",
+        "part_number": 1,
+        "bytes": 8,
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "x_alore": {
+      "upload_token": "utok_opaque",
+      "part_size_bytes": 8388608,
+      "max_part_bytes": 67108864
+    }
+  }
+}

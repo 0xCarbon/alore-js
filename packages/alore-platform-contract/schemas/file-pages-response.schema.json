@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AloreFilePagesResponse",
+  "description": "Paginated response body for GET /ai/v1/files/{file_id}/pages. Each entry carries a 0-based page_index (distinct from 1-based citation pages[]).",
+  "type": "object",
+  "required": ["id", "object", "status", "page_count", "pages"],
+  "additionalProperties": false,
+  "properties": {
+    "id": { "type": "string", "minLength": 1 },
+    "object": { "type": "string", "enum": ["file.pages"] },
+    "status": {
+      "type": "string",
+      "enum": ["text_ready", "indexing", "ready"]
+    },
+    "layout_id": { "type": "string", "minLength": 1 },
+    "page_count": { "type": "integer", "minimum": 0 },
+    "has_more": { "type": "boolean" },
+    "next_cursor": { "type": ["string", "null"] },
+    "pages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["layout_id", "page_index", "text", "spans"],
+        "additionalProperties": false,
+        "properties": {
+          "layout_id": { "type": "string", "minLength": 1 },
+          "page_index": {
+            "description": "Zero-based page index within the file layout.",
+            "type": "integer",
+            "minimum": 0
+          },
+          "text": { "type": "string" },
+          "spans": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    }
+  }
+}

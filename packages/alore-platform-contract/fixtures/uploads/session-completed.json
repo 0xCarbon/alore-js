@@ -1,0 +1,16 @@
+{
+  "schema": "upload-session.schema.json",
+  "valid": true,
+  "instance": {
+    "id": "upload_completed",
+    "object": "upload",
+    "bytes": 16,
+    "created_at": 1700000000,
+    "expires_at": 1700003600,
+    "filename": "brief.pdf",
+    "purpose": "assistants",
+    "mime_type": "application/pdf",
+    "status": "completed",
+    "file_id": "file_1"
+  }
+}

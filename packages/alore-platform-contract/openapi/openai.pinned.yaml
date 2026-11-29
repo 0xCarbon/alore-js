@@ -34,6 +34,26 @@ tags:
   - name: Responses
     description: Create and manage model responses.
 paths:
+  /decisions:
+    post:
+      operationId: createDecision
+      summary: Create a decision
+      description: Use this endpoint to quickly answer classification or scoring questions about some input. You can ask multiple questions in one request.
+      tags:
+        - Decisions
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DecisionRequest"
+        required: true
+      responses:
+        "200":
+          description: The answers and token usage.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DecisionResponse"
   /audio/speech:
     post:
       operationId: createSpeech
@@ -3364,26 +3384,6 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
-  /decisions:
-    post:
-      operationId: createDecision
-      summary: Create a decision
-      description: Use this endpoint to quickly answer classification or scoring questions about some input. You can ask multiple questions in one request.
-      tags:
-        - Decisions
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/DecisionRequest"
-        required: true
-      responses:
-        "200":
-          description: The answers and token usage.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/DecisionResponse"
 components:
   schemas:
     AddUploadPartRequest:

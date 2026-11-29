@@ -1,0 +1,14 @@
+{
+  "schema": "file-readiness.schema.json",
+  "valid": true,
+  "instance": {
+    "status": "failed",
+    "capabilities": {
+      "text": false,
+      "pages": false,
+      "search": false,
+      "transcript": false
+    },
+    "error_code": "unreadable"
+  }
+}

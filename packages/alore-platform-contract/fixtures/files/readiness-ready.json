@@ -1,0 +1,22 @@
+{
+  "schema": "file-readiness.schema.json",
+  "valid": true,
+  "instance": {
+    "status": "ready",
+    "capabilities": {
+      "text": true,
+      "pages": true,
+      "search": true,
+      "transcript": false
+    },
+    "page_count": 3,
+    "revision": 2,
+    "membership": {
+      "vector_store_id": "vs_1",
+      "status": "completed",
+      "generation": 2,
+      "indexed_pages": 3,
+      "total_pages": 3
+    }
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "schema": "response-x-alore.schema.json",
+  "valid": false,
+  "description": "Rejects deprecated x_alore.file_search_call.receipt include value in favor of x_alore.receipt.",
+  "instance": {
+    "include": ["x_alore.file_search_call.receipt"]
+  }
+}

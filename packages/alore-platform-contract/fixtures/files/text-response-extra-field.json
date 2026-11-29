@@ -1,0 +1,12 @@
+{
+  "schema": "file-text-response.schema.json",
+  "valid": false,
+  "description": "Closed output rejects unexpected extra property.",
+  "instance": {
+    "id": "file_1",
+    "object": "file.text",
+    "status": "ready",
+    "text": "hello",
+    "extra": true
+  }
+}

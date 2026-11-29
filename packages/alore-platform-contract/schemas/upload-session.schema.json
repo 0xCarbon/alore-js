@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AloreUploadSession",
+  "description": "Upload session inspection response for GET /ai/v1/uploads/{upload_id} and upload-token issuance.",
+  "type": "object",
+  "required": [
+    "id",
+    "object",
+    "bytes",
+    "created_at",
+    "expires_at",
+    "filename",
+    "purpose",
+    "status"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "id": { "type": "string", "minLength": 1 },
+    "object": { "type": "string", "enum": ["upload"] },
+    "bytes": { "type": "integer", "minimum": 0 },
+    "created_at": { "type": "integer", "minimum": 0 },
+    "expires_at": { "type": "integer", "minimum": 0 },
+    "filename": { "type": "string", "minLength": 1 },
+    "purpose": { "type": "string", "minLength": 1 },
+    "mime_type": { "type": "string", "minLength": 1 },
+    "status": {
+      "type": "string",
+      "enum": ["pending", "completed", "cancelled", "expired"]
+    },
+    "file_id": { "type": "string", "minLength": 1 },
+    "received_parts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["part_id", "part_number", "bytes"],
+        "additionalProperties": false,
+        "properties": {
+          "part_id": { "type": "string", "minLength": 1 },
+          "part_number": { "type": "integer", "minimum": 1 },
+          "bytes": { "type": "integer", "minimum": 0 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        }
+      }
+    },
+    "x_alore": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "upload_token": {
+          "description": "Short-lived upload-scoped credential returned with Cache-Control: no-store.",
+          "type": "string",
+          "minLength": 1
+        },
+        "part_size_bytes": { "type": "integer", "minimum": 1 },
+        "max_part_bytes": { "type": "integer", "minimum": 1 }
+      }
+    }
+  }
+}

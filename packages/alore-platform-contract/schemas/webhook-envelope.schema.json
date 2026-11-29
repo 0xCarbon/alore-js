@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "AloreEvent",
-  "description": "Webhook event envelope alore.evt/1. Delivery is at least once, so a receiver dedupes on id.",
+  "description": "Webhook event envelope alore.evt/1. Delivery is at least once, so a receiver dedupes on id. Canonical store-file events are vector_store.file.{indexing,completed,failed}; vector_store.file_ready is deprecated.",
   "type": "object",
   "required": ["id", "type", "time", "client", "org_ref", "subject", "seq", "data"],
   "additionalProperties": false,
@@ -9,12 +9,16 @@
     "id": { "description": "Event id, a plain string.", "type": "string", "minLength": 1 },
     "type": {
       "type": "string",
+      "description": "Event type. Canonical file and store-file events are file.{received,text_ready,ready,failed,deleted} and vector_store.file.{indexing,completed,failed}; vector_store.file_ready is a deprecated alias for vector_store.file.completed.",
       "enum": [
         "file.received",
         "file.text_ready",
         "file.ready",
         "file.failed",
         "file.deleted",
+        "vector_store.file.indexing",
+        "vector_store.file.completed",
+        "vector_store.file.failed",
         "vector_store.file_ready",
         "job.progress",
         "job.completed",

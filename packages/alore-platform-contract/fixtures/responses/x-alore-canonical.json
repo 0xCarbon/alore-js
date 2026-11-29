@@ -1,0 +1,30 @@
+{
+  "schema": "response-x-alore.schema.json",
+  "valid": true,
+  "instance": {
+    "include": [
+      "file_search_call.results",
+      "x_alore.receipt",
+      "x_alore.timing",
+      "x_alore.grounding_events"
+    ],
+    "x_alore": {
+      "sources": [
+        {
+          "vector_store_id": "vs_1",
+          "file_id": "file_1"
+        }
+      ],
+      "context": {
+        "whole_scope": "auto",
+        "prewarm": false,
+        "images": false,
+        "image_budget": 0
+      },
+      "readiness": "strict",
+      "max_wait_ms": 5000,
+      "history": "read_only",
+      "base_item_id": "item_1"
+    }
+  }
+}

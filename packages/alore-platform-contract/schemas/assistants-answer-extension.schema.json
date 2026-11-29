@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AloreAssistantsAnswerExtension",
+  "description": "Top-level x_alore.answer extension on Assistants Message/Run objects (never inside 512-char message.metadata).",
+  "type": "object",
+  "required": ["calls"],
+  "additionalProperties": false,
+  "properties": {
+    "calls": {
+      "type": "object",
+      "required": ["answer", "retry", "regen", "repair", "final"],
+      "additionalProperties": false,
+      "properties": {
+        "answer": { "type": "integer", "minimum": 0 },
+        "retry": { "type": "integer", "minimum": 0 },
+        "regen": { "type": "integer", "minimum": 0 },
+        "repair": { "type": "integer", "minimum": 0 },
+        "final": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "evidence_file_ids": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    }
+  }
+}
