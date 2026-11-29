@@ -66,11 +66,20 @@ export function stripReservedTenancyHeaders(
   return out;
 }
 
+/** Linear-time trailing-slash strip (avoids polynomial `/\/+$/` regex backtracking). */
+export function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return value.slice(0, end);
+}
+
 function normalizeRelativePath(urlString: string, baseURL: string): string {
   try {
     const parsed = new URL(urlString);
     const base = new URL(baseURL);
-    const basePath = base.pathname.replace(/\/+$/, '');
+    const basePath = stripTrailingSlashes(base.pathname);
     if (parsed.pathname.startsWith(basePath)) {
       const rel = parsed.pathname.slice(basePath.length);
       return rel.startsWith('/') ? rel : `/${rel}`;
@@ -99,7 +108,7 @@ export function classifyRetryPolicy(params: {
   isStreaming?: boolean;
 }): RetryPolicyDecision {
   const method = params.method.toUpperCase();
-  const path = params.relativePath.replace(/\/+$/, '') || '/';
+  const path = stripTrailingSlashes(params.relativePath) || '/';
 
   if (params.isStreaming || /text\/event-stream/i.test(params.headers.get('accept') ?? '')) {
     return { allowTransientRetry: false, reason: 'streaming_operation' };

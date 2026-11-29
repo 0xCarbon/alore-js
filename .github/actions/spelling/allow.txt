@@ -1,14 +1,17 @@
 AADSTS
 abi
 abigen
+Abortable
 abreu
 accapr
 accumsan
+acked
 actix
 aead
 AESGCM
 afas
 AGG
+aimd
 airbnb
 ajv
 alchemyapi
@@ -111,6 +114,7 @@ dignissim
 direto
 dkls
 dlog
+docqa
 dominguez
 dotenv
 dotenvy
@@ -122,13 +126,17 @@ eip
 elana
 embeddings
 Emc
+emoji
 enim
+entrypoints
 erc
 Eszom
+etag
 ethereum
 etherscan
 euc
 eur
+evals
 Evento
 evm
 evt
@@ -156,6 +164,7 @@ globalstate
 google
 grafana
 gsn
+hayro
 Hbl
 healthcheck
 hendrerit
@@ -264,6 +273,7 @@ nums
 nwe
 nxyz
 oai
+occ
 ocr
 OIDC
 OMSPk
@@ -278,6 +288,7 @@ otp
 otpauth
 pancakeswap
 passwordless
+pdfjs
 pegar
 photografos
 picsum
@@ -310,11 +321,17 @@ readme
 realip
 realtime
 reauth
+rechunking
 redeliveries
+regen
 renovada
+replayable
 requiredness
 reqwest
 rerank
+retryable
+rewindable
+Rfc
 Rgx
 rhoncus
 rlp
@@ -351,6 +368,7 @@ spacebar
 spam
 sqlx
 srv
+sse
 ssl
 sslmode
 sso
@@ -360,7 +378,9 @@ Stablecoin
 stackos
 stdio
 sua
+subpaths
 swc
+systemone
 tailwindcss
 Tardezinha
 TContext
@@ -376,6 +396,7 @@ testpassword
 testuser
 TEvent
 textbox
+TFile
 tgz
 Thiaguinho
 thiserror
@@ -394,6 +415,7 @@ tsdb
 tsquery
 tsvector
 tsx
+Ttl
 tts
 TVCJH
 twofa
@@ -416,6 +438,7 @@ usr
 utf
 utm
 utoipa
+utok
 uuid
 uvm
 varius

@@ -145,8 +145,8 @@ test('per-operation retry policy: read-only search POST retries 503; 409, create
   assert.equal(page.data[0]?.file_id, 'f-1');
   assert.equal(counts.vsSearch, 2);
 
-  const agg = await client.search({ vector_store_ids: ['vs-1'], query: 'contract' });
-  assert.equal(agg.hits[0]?.file_id, 'f-1');
+  const aggregated = await client.search({ vector_store_ids: ['vs-1'], query: 'contract' });
+  assert.equal(aggregated.hits[0]?.file_id, 'f-1');
   assert.equal(counts.aggregateSearch, 2);
 
   // HTTP 409 MUST NEVER retry even with Idempotency-Key
@@ -221,8 +221,8 @@ test('verifyWebhook: exact raw-byte HMAC, parsed.id === webhook-id, strict RFC 3
     };
   };
 
-  // 1. Typed dual-key rotation: unprefixed raw_utf8_legacy ("QUJD" like Rust webhooks.rs) + whsec_base64
-  const rawLegacyKey = 'QUJD';
+  // 1. Typed dual-key rotation: unprefixed raw_utf8_legacy ("QUJD" like Rust webhooks.rs) + whsec_base64 #no-spell-check-line
+  const rawLegacyKey = 'QUJD'; // #no-spell-check-line
   const prefixedBytes = Buffer.from('rotated-new-secret');
   const prefixedKey = `whsec_${prefixedBytes.toString('base64')}`;
   const body = Buffer.from(JSON.stringify(fixture), 'utf8');
@@ -387,7 +387,7 @@ test('per-client expiring /meta cache isolates orgs/credentials, respects ETag r
   resetMetaCache();
   const fetchCounts = { a: 0, b: 0 };
   let etag = '"v1"';
-  let orgAFeatures = ['feature-a-v1'];
+  let orgAlphaFeatures = ['feature-a-v1'];
 
   function makeClient(org: 'a' | 'b') {
     return aloreClient(
@@ -401,7 +401,7 @@ test('per-client expiring /meta cache isolates orgs/credentials, respects ETag r
           const path = new URL(String(url)).pathname;
           if (path.endsWith('/meta')) {
             fetchCounts[org] += 1;
-            const features = org === 'a' ? orgAFeatures : ['feature-b'];
+            const features = org === 'a' ? orgAlphaFeatures : ['feature-b'];
             return new Response(JSON.stringify({ contract: '0.1.0-alpha.1', features }), {
               status: 200,
               headers: {
@@ -450,7 +450,7 @@ test('per-client expiring /meta cache isolates orgs/credentials, respects ETag r
 
   // Passive Alore-Features-ETag change invalidates client A's cache automatically
   etag = '"v2"';
-  orgAFeatures = ['feature-a-v2'];
+  orgAlphaFeatures = ['feature-a-v2'];
   await a.files.retrieve('f-1'); // observes new ETag
   const refreshedA = await a.meta();
   assert.deepEqual(refreshedA.features, ['feature-a-v2']);

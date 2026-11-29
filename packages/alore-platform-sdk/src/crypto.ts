@@ -42,7 +42,11 @@ export function timingSafeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
   return diff === 0;
 }
 
-const BASE64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const BASE64_CHARS = [
+  ...Array.from({ length: 26 }, (_, i) => String.fromCharCode(65 + i)),
+  ...Array.from({ length: 26 }, (_, i) => String.fromCharCode(97 + i)),
+  '0123456789+/',
+].join('');
 const BASE64_LUT = new Int16Array(128).fill(-1);
 for (let i = 0; i < BASE64_CHARS.length; i += 1) {
   BASE64_LUT[BASE64_CHARS.charCodeAt(i)] = i;
@@ -196,9 +200,9 @@ export function sha256Bytes(data: Uint8Array): Uint8Array {
       // eslint-disable-next-line no-bitwise
       const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
       // eslint-disable-next-line no-bitwise
-      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const majority = (a & b) ^ (a & c) ^ (b & c);
       // eslint-disable-next-line no-bitwise
-      const temp2 = (S0 + maj) >>> 0;
+      const temp2 = (S0 + majority) >>> 0;
 
       h = g;
       g = f;

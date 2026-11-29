@@ -1016,7 +1016,11 @@ export function createFake(options = {}) {
     } catch {
       return finish(problem('invalid_request', { detail: 'The request target is malformed.' }));
     }
-    const path = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, '') : url.pathname;
+    let pathEnd = url.pathname.length;
+    while (pathEnd > 1 && url.pathname.charCodeAt(pathEnd - 1) === 47) {
+      pathEnd -= 1;
+    }
+    const path = url.pathname.slice(0, pathEnd);
     let result;
     if (path === API_PREFIX || path.startsWith(`${API_PREFIX}/`)) {
       result = await handleApi({

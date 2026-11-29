@@ -26,7 +26,7 @@ import {
   resetMetaCache,
 } from './meta.js';
 import { assertCompatibleContract, isValidSemver } from './semver.js';
-import { createAloreTransport } from './transport.js';
+import { createAloreTransport, stripTrailingSlashes } from './transport.js';
 import {
   convertOffsetToUtf16,
   createTurnReducer,
@@ -152,7 +152,7 @@ function normalizeBrowserBaseURL(raw: string): string {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new TypeError(`AloreBrowserClientConfig.baseURL must use http or https: ${raw}`);
   }
-  return raw.replace(/\/+$/, '');
+  return stripTrailingSlashes(raw);
 }
 
 /**
