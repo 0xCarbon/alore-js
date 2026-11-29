@@ -384,6 +384,13 @@ export interface ResumableUploadOptions {
   createGrant?: string;
   /** Optional upload-token refresh callback invoked when an upload-scoped credential expires. */
   refreshUploadToken?: (uploadId: string) => Promise<string>;
+  /**
+   * Maximum bytes buffered in memory when uploading an unsized one-shot `StreamUploadSource`
+   * (default: 64 MiB). Sized streams upload sequentially in `O(partSizeBytes)` without full buffering.
+   */
+  maxStreamBufferBytes?: number;
+  /** Maximum retries for individual numbered parts on transient 429/503 errors (default: 3). */
+  partMaxRetries?: number;
   /** Optional progress callback. */
   onProgress?: (progress: {
     uploadId: string;
@@ -602,16 +609,36 @@ export type CanonicalIncludeValue =
   | 'x_alore.timing'
   | 'x_alore.grounding_events';
 
+export type CanonicalContextImagesPolicy =
+  | 'none'
+  | 'retrieved'
+  | 'whole_small'
+  | 'edges_and_salient'
+  | 'auto';
+
+export type CanonicalReadinessPolicy = 'answer_now' | 'wait_semantic' | 'wait_complete';
+
+export interface CanonicalXAloreSource {
+  vector_store_id?: string;
+  source_id?: string;
+  file_id?: string;
+  label?: string;
+  filters?: Record<string, unknown>;
+  max_num_results?: number;
+}
+
 export interface CanonicalXAloreRequestExtension {
-  sources?: Array<{ vector_store_id?: string; file_id?: string }>;
+  sources?: CanonicalXAloreSource[];
+  focus_file_ids?: string[];
   context?: {
     whole_scope?: 'auto' | 'off';
     prewarm?: boolean;
-    images?: boolean;
+    images?: CanonicalContextImagesPolicy;
     image_budget?: number;
   };
-  readiness?: 'strict' | 'best_effort';
+  readiness?: CanonicalReadinessPolicy;
   max_wait_ms?: number;
+  require_retrieval?: 'first_step';
   verification?: Record<string, unknown>;
   privacy?: Record<string, unknown>;
   history?: 'read_only';
@@ -706,8 +733,26 @@ export interface AssistantsAnswerCalls {
   final: number;
 }
 
+export interface AssistantsAnswerScope {
+  pending: number;
+  searched: number;
+}
+
+export interface AssistantsAnswerAction {
+  type: string;
+  label?: string;
+  reason?: string;
+}
+
 export interface AssistantsAnswerExtension {
+  mode?: string;
+  context_source?: string;
+  scope?: AssistantsAnswerScope;
+  rerank?: boolean;
+  effort?: string;
+  effort_source?: string;
   calls: AssistantsAnswerCalls;
+  actions?: AssistantsAnswerAction[];
   evidence_file_ids?: string[];
 }
 

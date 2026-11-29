@@ -1,0 +1,9 @@
+{
+  "schema": "response-x-alore.schema.json",
+  "valid": true,
+  "instance": {
+    "x_alore": {
+      "context": { "images": "whole_small" }
+    }
+  }
+}

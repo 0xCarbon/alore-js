@@ -12,12 +12,14 @@ import {
   AloreNotImplementedError,
   AlorePayloadTooLargeError,
   AloreProblemError,
+  AloreUnavailableError,
   assertIdempotencyKey,
   buildTenancyHeaders,
   deriveIdempotencyKey,
   generateIdempotencyKey,
   resetMetaCache,
 } from '../src/index.js';
+import { createAloreTransport } from '../src/transport.js';
 import {
   AloreWebhookVerificationError,
   normalizeWebhookEventType,
@@ -646,4 +648,193 @@ test('fromUrl legacy Rust plain JSON error adapter maps to typed AloreProblemErr
       }),
     AlorePayloadTooLargeError,
   );
+});
+
+test('non-replayable ReadableStream body is never retried on 503 and AbortSignal listeners are cleaned up', async () => {
+  let streamAttempts = 0;
+  const transport = createAloreTransport({
+    baseURL: 'https://synthetic.invalid/ai/v1',
+    apiKey: 'sk-test',
+    minContract: '0.1.0-alpha.1',
+    tenancyHeaders: { 'X-Alore-Data-Class': 'synthetic' },
+    maxRetries: 3,
+    timeout: 5000,
+    fetch: async (_url, init) => {
+      if (init?.method === 'POST') {
+        streamAttempts += 1;
+        return problemResponse('unavailable', 503, 'upstream_down', 'try later', {
+          'retry-after': '0',
+        });
+      }
+      return Response.json({ ok: true });
+    },
+  });
+
+  const bodyStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new Uint8Array([1, 2, 3]));
+      controller.close();
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      transport.requestRaw('/uploads/up-1/parts', {
+        method: 'POST',
+        headers: { 'X-Alore-Part-Number': '1' },
+        rawBody: bodyStream,
+      }),
+    AloreUnavailableError,
+  );
+  assert.equal(streamAttempts, 1);
+
+  // Verify long-lived caller AbortSignal does not accumulate listeners across requests
+  const ac = new AbortController();
+  let activeListeners = 0;
+  const origAdd = ac.signal.addEventListener.bind(ac.signal);
+  const origRemove = ac.signal.removeEventListener.bind(ac.signal);
+  ac.signal.addEventListener = ((...args: Parameters<typeof origAdd>) => {
+    activeListeners += 1;
+    return origAdd(...args);
+  }) as typeof ac.signal.addEventListener;
+  ac.signal.removeEventListener = ((...args: Parameters<typeof origRemove>) => {
+    activeListeners -= 1;
+    return origRemove(...args);
+  }) as typeof ac.signal.removeEventListener;
+
+  for (let i = 0; i < 5; i += 1) {
+    await transport.requestJson('/ping', { method: 'GET', signal: ac.signal });
+  }
+  assert.equal(activeListeners, 0);
+});
+
+test('browser.meta() caches per-client with TTL, invalidates on ETag/resetMetaCache, validates shape, and worker recreates after crash', async () => {
+  resetMetaCache();
+  let metaFetches = 0;
+  let currentEtag = 'v1';
+  let malformedMeta = false;
+
+  const browser = aloreBrowserClient(
+    {
+      baseURL: 'https://synthetic.invalid/ai/v1',
+      grantSupplier: () => 'short-lived-grant',
+      minContract: '0.1.0-alpha.1',
+      metaCacheTtlMs: 60_000,
+      maxRetries: 0,
+      fetch: async (url) => {
+        const path = new URL(String(url)).pathname;
+        if (path === '/ai/v1/meta') {
+          metaFetches += 1;
+          if (malformedMeta) {
+            return Response.json({ contract: '0.1.0-alpha.1', features: 'not-an-array' });
+          }
+          return new Response(
+            JSON.stringify({ contract: '0.1.0-alpha.1', features: [`etag-${currentEtag}`] }),
+            {
+              status: 200,
+              headers: {
+                'content-type': 'application/json',
+                'alore-features-etag': currentEtag,
+              },
+            },
+          );
+        }
+        return new Response(JSON.stringify({ id: 'f-1', status: 'processed' }), {
+          status: 200,
+          headers: {
+            'content-type': 'application/json',
+            'alore-features-etag': currentEtag,
+          },
+        });
+      },
+    },
+    { orgRef: 'org-browser', subjectRef: 'user-1', dataClass: 'customer' },
+  );
+
+  // Cached hit
+  const m1 = await browser.meta();
+  const m2 = await browser.meta();
+  assert.equal(metaFetches, 1);
+  assert.deepEqual(m1.features, ['etag-v1']);
+  assert.deepEqual(m2.features, ['etag-v1']);
+
+  // Passive ETag change on another endpoint invalidates browser meta cache
+  currentEtag = 'v2';
+  await browser.files.retrieve('f-1');
+  const m3 = await browser.meta();
+  assert.equal(metaFetches, 2);
+  assert.deepEqual(m3.features, ['etag-v2']);
+
+  // Epoch-based resetMetaCache() invalidates browser cache without retaining references
+  resetMetaCache();
+  const m4 = await browser.meta();
+  assert.equal(metaFetches, 3);
+  assert.deepEqual(m4.features, ['etag-v2']);
+
+  // Malformed features rejected by assertAloreMeta
+  malformedMeta = true;
+  await assert.rejects(
+    () => browser.meta({ refresh: true }),
+    (err: unknown) => err instanceof TypeError && /Invalid GET \/meta features/.test(err.message),
+  );
+
+  // Worker crash terminates dead worker and spawns a fresh worker on next hash()
+  let factoryCalls = 0;
+  let firstWorkerTerminated = false;
+  const workerClient = createBlake3WorkerClient({
+    workerFactory: () => {
+      factoryCalls += 1;
+      const instanceNumber = factoryCalls;
+      const msgListeners = new Set<(event: unknown) => void>();
+      const errListeners = new Set<(event: unknown) => void>();
+      const mock: HashWorkerLike = {
+        postMessage(msg: unknown) {
+          const req = msg as { requestId: string };
+          setTimeout(() => {
+            if (instanceNumber === 1) {
+              for (const fn of errListeners) fn({ message: 'wasm trap' });
+            } else {
+              for (const fn of msgListeners) {
+                fn({
+                  data: {
+                    requestId: req.requestId,
+                    rootHex: 'd'.repeat(64),
+                    partDigestsHex: ['e'.repeat(64)],
+                    bytesHashed: 4,
+                  },
+                });
+              }
+            }
+          }, 1);
+        },
+        addEventListener(type, listener) {
+          if (type === 'message') msgListeners.add(listener);
+          if (type === 'error') errListeners.add(listener);
+        },
+        removeEventListener(type, listener) {
+          if (type === 'message') msgListeners.delete(listener);
+          if (type === 'error') errListeners.delete(listener);
+        },
+        terminate() {
+          if (instanceNumber === 1) firstWorkerTerminated = true;
+          msgListeners.clear();
+          errListeners.clear();
+        },
+      };
+      return mock;
+    },
+  });
+
+  const crashed = await workerClient.hash(new Uint8Array([1, 2, 3, 4]));
+  assert.equal(crashed.supported, false);
+  assert.equal(crashed.reason, 'worker_error');
+  assert.equal(firstWorkerTerminated, true);
+
+  const recovered = await workerClient.hash(new Uint8Array([1, 2, 3, 4]));
+  assert.equal(factoryCalls, 2);
+  assert.equal(recovered.supported, true);
+  if (recovered.supported) {
+    assert.equal(recovered.rootHex, 'd'.repeat(64));
+  }
+  workerClient.terminate();
 });

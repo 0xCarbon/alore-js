@@ -12,17 +12,23 @@
       "sources": [
         {
           "vector_store_id": "vs_1",
-          "file_id": "file_1"
+          "source_id": "src_1",
+          "file_id": "file_1",
+          "label": "Petition",
+          "filters": { "type": "eq", "key": "kind", "value": "brief" },
+          "max_num_results": 8
         }
       ],
+      "focus_file_ids": ["file_1"],
       "context": {
         "whole_scope": "auto",
         "prewarm": false,
-        "images": false,
-        "image_budget": 0
+        "images": "edges_and_salient",
+        "image_budget": 4
       },
-      "readiness": "strict",
+      "readiness": "wait_semantic",
       "max_wait_ms": 5000,
+      "require_retrieval": "first_step",
       "history": "read_only",
       "base_item_id": "item_1"
     }

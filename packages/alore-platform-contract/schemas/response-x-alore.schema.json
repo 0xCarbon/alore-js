@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "AloreResponseRequestExtension",
-  "description": "Canonical x_alore request extension and include values for Responses and Search.",
+  "description": "Canonical x_alore request extension and include values for Responses and Search (unified across chapters 12, 15, 19 and 22).",
   "x-alore-input": true,
   "type": "object",
   "properties": {
@@ -28,21 +28,39 @@
             "type": "object",
             "properties": {
               "vector_store_id": { "type": "string", "minLength": 1 },
-              "file_id": { "type": "string", "minLength": 1 }
+              "source_id": { "type": "string", "minLength": 1 },
+              "file_id": { "type": "string", "minLength": 1 },
+              "label": { "type": "string", "minLength": 1 },
+              "filters": { "type": "object" },
+              "max_num_results": { "type": "integer", "minimum": 1 }
             }
           }
+        },
+        "focus_file_ids": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
         },
         "context": {
           "type": "object",
           "properties": {
             "whole_scope": { "type": "string", "enum": ["auto", "off"] },
             "prewarm": { "type": "boolean" },
-            "images": { "type": "boolean" },
+            "images": {
+              "type": "string",
+              "enum": ["none", "retrieved", "whole_small", "edges_and_salient", "auto"]
+            },
             "image_budget": { "type": "integer", "minimum": 0 }
           }
         },
-        "readiness": { "type": "string", "enum": ["strict", "best_effort"] },
+        "readiness": {
+          "type": "string",
+          "enum": ["answer_now", "wait_semantic", "wait_complete"]
+        },
         "max_wait_ms": { "type": "integer", "minimum": 0 },
+        "require_retrieval": {
+          "type": "string",
+          "enum": ["first_step"]
+        },
         "verification": { "type": "object" },
         "privacy": { "type": "object" },
         "history": { "type": "string", "enum": ["read_only"] },

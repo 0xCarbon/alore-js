@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { aloreBrowserClient } from '../src/browser.js';
 import {
   aloreClient,
+  AloreConflictError,
   AloreProtocolError,
   convertOffsetToUtf16,
   extractAssistantsAnswerExtension,
@@ -745,19 +747,33 @@ test('citation mapper handles A😀éZ under utf8_bytes and unicode_scalars, re
     (err: unknown) => err instanceof AloreProtocolError && err.code === 'invalid_citation_pages',
   );
 
-  // Assistants top-level x_alore.answer extraction (ignores 512-char metadata)
+  // Assistants top-level x_alore.answer extraction (ignores 512-char metadata, preserves canonical fields)
   const answerExt = extractAssistantsAnswerExtension({
     id: 'msg_1',
-    metadata: { calls: '{"answer":99}' },
+    metadata: { calls: '{"answer":99}', mode: 'legacy' },
     x_alore: {
       answer: {
+        mode: 'docqa',
+        context_source: 'vector_store',
+        scope: { pending: 0, searched: 3 },
+        rerank: true,
+        effort: 'medium',
+        effort_source: 'auto',
         calls: { answer: 1, retry: 1, regen: 0, repair: 1, final: 1 },
+        actions: [{ type: 'focus_files', label: 'Focus cited files', reason: 'narrow_scope' }],
         evidence_file_ids: ['file_a', 'file_b'],
       },
     },
   });
   assert.deepEqual(answerExt, {
+    mode: 'docqa',
+    context_source: 'vector_store',
+    scope: { pending: 0, searched: 3 },
+    rerank: true,
+    effort: 'medium',
+    effort_source: 'auto',
     calls: { answer: 1, retry: 1, regen: 0, repair: 1, final: 1 },
+    actions: [{ type: 'focus_files', label: 'Focus cited files', reason: 'narrow_scope' }],
     evidence_file_ids: ['file_a', 'file_b'],
   });
 });
@@ -842,4 +858,439 @@ test('EphemeralResponse vs StoredResponse compile-time & runtime guards, readOnl
     (err: unknown) =>
       err instanceof AloreProtocolError && err.code === 'invalid_conversation_sources_envelope',
   );
+});
+
+// ---------------------------------------------------------------- P0/P1 Upload Security, Bounded Streaming & Live AIMD
+
+test('createGrant overrides apiKey/tenancy.grant/grantSupplier on POST /uploads and switches to upload_token for parts', async () => {
+  const seenCreateHeaders: Array<{
+    surface: string;
+    grant: string | null;
+    auth: string | null;
+    apiKey: string | null;
+  }> = [];
+  const seenPartHeaders: Array<{
+    surface: string;
+    grant: string | null;
+    auth: string | null;
+  }> = [];
+
+  const makeFetch =
+    (surface: string): typeof globalThis.fetch =>
+    async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      const h = new Headers(init?.headers);
+      if (path === '/ai/v1/uploads') {
+        seenCreateHeaders.push({
+          surface,
+          grant: h.get('x-alore-grant'),
+          auth: h.get('authorization'),
+          apiKey: h.get('x-api-key'),
+        });
+        return Response.json({
+          id: `up-${surface}`,
+          object: 'upload',
+          bytes: 4,
+          created_at: 1,
+          expires_at: 999999,
+          filename: 'doc.pdf',
+          purpose: 'assistants',
+          status: 'pending',
+          x_alore: { upload_token: `tok-${surface}` },
+        });
+      }
+      if (path === `/ai/v1/uploads/up-${surface}/parts`) {
+        seenPartHeaders.push({
+          surface,
+          grant: h.get('x-alore-grant'),
+          auth: h.get('authorization'),
+        });
+        return Response.json({ id: `part-${surface}-1` });
+      }
+      if (path === `/ai/v1/uploads/up-${surface}/complete`) {
+        return Response.json({
+          id: `up-${surface}`,
+          object: 'upload',
+          bytes: 4,
+          created_at: 1,
+          expires_at: 999999,
+          filename: 'doc.pdf',
+          purpose: 'assistants',
+          status: 'completed',
+          file_id: `file-${surface}`,
+        });
+      }
+      return new Response('missing', { status: 404 });
+    };
+
+  // Server client with BOTH apiKey AND tenancy.grant must still send exact createGrant and NO Authorization/X-API-KEY
+  const serverClient = aloreClient(
+    {
+      baseURL: 'https://synthetic.invalid/ai/v1',
+      apiKey: 'sk-server-secret',
+      authMode: 'api-key',
+      minContract: '0.1.0-alpha.1',
+      maxRetries: 0,
+      fetch: makeFetch('server'),
+    },
+    {
+      orgRef: 'org-1',
+      subjectRef: 'user-1',
+      dataClass: 'customer',
+      grant: 'tenancy-grant-must-not-override',
+    },
+  );
+  const serverRes = await serverClient.uploads.upload(new Uint8Array([1, 2, 3, 4]), {
+    filename: 'doc.pdf',
+    mimeType: 'application/pdf',
+    createGrant: 'one-use-create-grant-server',
+  }).result;
+  assert.equal(serverRes.fileId, 'file-server');
+
+  // Browser client with grantSupplier must send exact createGrant on POST /uploads (NOT grantSupplier)
+  const browserClient = aloreBrowserClient(
+    {
+      baseURL: 'https://synthetic.invalid/ai/v1',
+      grantSupplier: () => 'supplier-grant-must-not-override',
+      minContract: '0.1.0-alpha.1',
+      maxRetries: 0,
+      fetch: makeFetch('browser'),
+    },
+    { orgRef: 'org-1', subjectRef: 'user-1', dataClass: 'customer' },
+  );
+  const browserRes = await browserClient.uploads.upload(new Uint8Array([5, 6, 7, 8]), {
+    filename: 'doc.pdf',
+    mimeType: 'application/pdf',
+    createGrant: 'one-use-create-grant-browser',
+  }).result;
+  assert.equal(browserRes.fileId, 'file-browser');
+
+  assert.deepEqual(seenCreateHeaders, [
+    {
+      surface: 'server',
+      grant: 'one-use-create-grant-server',
+      auth: null,
+      apiKey: null,
+    },
+    {
+      surface: 'browser',
+      grant: 'one-use-create-grant-browser',
+      auth: null,
+      apiKey: null,
+    },
+  ]);
+  assert.deepEqual(seenPartHeaders, [
+    { surface: 'server', grant: null, auth: 'Bearer tok-server' },
+    { surface: 'browser', grant: null, auth: 'Bearer tok-browser' },
+  ]);
+});
+
+test('StreamUploadSource uploads sized streams sequentially in O(partSize) without full buffering and caps unsized streams', async () => {
+  const timeline: string[] = [];
+  const receivedBytes: number[] = [];
+  let createCalls = 0;
+
+  const client = aloreClient(
+    {
+      baseURL: 'https://synthetic.invalid/ai/v1',
+      apiKey: 'sk-test',
+      minContract: '0.1.0-alpha.1',
+      maxRetries: 0,
+      fetch: async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        if (path === '/ai/v1/uploads') {
+          createCalls += 1;
+          timeline.push('create');
+          return Response.json({
+            id: 'up-stream',
+            object: 'upload',
+            bytes: 24,
+            created_at: 1,
+            expires_at: 999999,
+            filename: 'big.bin',
+            purpose: 'assistants',
+            status: 'pending',
+          });
+        }
+        if (path === '/ai/v1/uploads/up-stream/parts') {
+          const partNum = new Headers(init?.headers).get('x-alore-part-number') ?? '?';
+          const form = init?.body as FormData;
+          const file = form.get('data') as Blob;
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          receivedBytes.push(...bytes);
+          timeline.push(`upload-part-${partNum}`);
+          return Response.json({ id: `p-${partNum}` });
+        }
+        if (path === '/ai/v1/uploads/up-stream/complete') {
+          timeline.push('complete');
+          return Response.json({
+            id: 'up-stream',
+            object: 'upload',
+            bytes: 24,
+            created_at: 1,
+            expires_at: 999999,
+            filename: 'big.bin',
+            purpose: 'assistants',
+            status: 'completed',
+            file_id: 'file-stream-ok',
+          });
+        }
+        return new Response('missing', { status: 404 });
+      },
+    },
+    { orgRef: 'org-1', subjectRef: null, dataClass: 'synthetic' },
+  );
+
+  // Pull-driven 24-byte stream yielded as three 8-byte chunks
+  const expected = new Uint8Array(24);
+  for (let i = 0; i < 24; i += 1) expected[i] = i + 1;
+  let chunkIndex = 0;
+  const pullStream = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        if (chunkIndex >= 3) {
+          controller.close();
+          return;
+        }
+        const n = chunkIndex + 1;
+        timeline.push(`pull-${n}`);
+        controller.enqueue(expected.subarray(chunkIndex * 8, (chunkIndex + 1) * 8));
+        chunkIndex += 1;
+      },
+    },
+    { highWaterMark: 0 },
+  );
+
+  const handle = client.uploads.upload(
+    { kind: 'stream', stream: pullStream, size: 24 },
+    { filename: 'big.bin', mimeType: 'application/octet-stream', partSizeBytes: 8 },
+  );
+  const done = await handle.result;
+  assert.equal(done.fileId, 'file-stream-ok');
+  assert.deepEqual(receivedBytes, Array.from(expected));
+
+  // Verify Part 1 was uploaded BEFORE chunk 2 was even pulled (O(partSize) streaming!)
+  assert.ok(
+    timeline.indexOf('upload-part-1') > timeline.indexOf('pull-1') &&
+      timeline.indexOf('upload-part-1') < timeline.indexOf('pull-2'),
+    `Expected upload-part-1 before pull-2, got timeline: ${timeline.join(', ')}`,
+  );
+  assert.ok(
+    timeline.indexOf('upload-part-2') < timeline.indexOf('pull-3'),
+    `Expected upload-part-2 before pull-3, got timeline: ${timeline.join(', ')}`,
+  );
+
+  // Unsized stream exceeding maxStreamBufferBytes MUST fail fast, cancel stream, and never call POST /uploads
+  const beforeCalls = createCalls;
+  let cancelled = false;
+  let oversizedPulls = 0;
+  const oversizedUnsized = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        oversizedPulls += 1;
+        controller.enqueue(new Uint8Array(10));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    },
+    { highWaterMark: 0 },
+  );
+
+  await assert.rejects(
+    () =>
+      client.uploads.upload(
+        { kind: 'stream', stream: oversizedUnsized },
+        {
+          filename: 'too-big.bin',
+          mimeType: 'application/octet-stream',
+          maxStreamBufferBytes: 16,
+        },
+      ).result,
+    (err: unknown) =>
+      err instanceof AloreProtocolError && err.code === 'stream_buffer_limit_exceeded',
+  );
+  assert.equal(createCalls, beforeCalls);
+  assert.equal(cancelled, true);
+  assert.equal(oversizedPulls, 2);
+});
+
+test('resumable upload enforces live AIMD concurrency throttle on 429, reopens slices on retry, and never retries HTTP 409', async () => {
+  const payload = new Uint8Array(24);
+  for (let i = 0; i < 24; i += 1) payload[i] = i;
+
+  const sliceCalls = new Map<string, number>();
+  let part1Failures = 0;
+  let activePartRequests = 0;
+  let throttled = false;
+  let maxConcurrentAfterThrottle = 0;
+  const pendingResolvers: Array<() => void> = [];
+
+  const client = aloreClient(
+    {
+      baseURL: 'https://synthetic.invalid/ai/v1',
+      apiKey: 'sk-test',
+      minContract: '0.1.0-alpha.1',
+      maxRetries: 0,
+      fetch: async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        if (path === '/ai/v1/uploads') {
+          return Response.json({
+            id: 'up-aimd',
+            object: 'upload',
+            bytes: 24,
+            created_at: 1,
+            expires_at: 999999,
+            filename: 'aimd.pdf',
+            purpose: 'assistants',
+            status: 'pending',
+          });
+        }
+        if (path === '/ai/v1/uploads/up-aimd/parts') {
+          const partNum = Number(new Headers(init?.headers).get('x-alore-part-number'));
+          activePartRequests += 1;
+          if (throttled && activePartRequests > maxConcurrentAfterThrottle) {
+            maxConcurrentAfterThrottle = activePartRequests;
+          }
+          try {
+            if (partNum === 1 && part1Failures === 0) {
+              part1Failures += 1;
+              // Wait until 4 parts are concurrently in flight, then emit 429 to halve concurrency (4 -> 2)
+              await new Promise((resolve) => {
+                setTimeout(resolve, 15);
+              });
+              throttled = true;
+              return new Response(
+                JSON.stringify({
+                  type: 'rate_limited',
+                  title: 'Rate limited',
+                  status: 429,
+                  error: {
+                    type: 'rate_limited',
+                    message: 'slow down',
+                    code: 'rate_limited',
+                    param: null,
+                  },
+                }),
+                {
+                  status: 429,
+                  headers: {
+                    'content-type': 'application/problem+json',
+                    'retry-after': '0',
+                  },
+                },
+              );
+            }
+            await new Promise<void>((resolve) => {
+              pendingResolvers.push(resolve);
+              setTimeout(resolve, 25);
+            });
+            return Response.json({ id: `part-${partNum}` });
+          } finally {
+            activePartRequests -= 1;
+          }
+        }
+        if (path === '/ai/v1/uploads/up-aimd/complete') {
+          const body = JSON.parse(String(init?.body)) as { part_ids: string[] };
+          assert.deepEqual(body.part_ids, [
+            'part-1',
+            'part-2',
+            'part-3',
+            'part-4',
+            'part-5',
+            'part-6',
+          ]);
+          return Response.json({
+            id: 'up-aimd',
+            object: 'upload',
+            bytes: 24,
+            created_at: 1,
+            expires_at: 999999,
+            filename: 'aimd.pdf',
+            purpose: 'assistants',
+            status: 'completed',
+            file_id: 'file-aimd-ok',
+          });
+        }
+        return new Response('missing', { status: 404 });
+      },
+    },
+    { orgRef: 'org-1', subjectRef: null, dataClass: 'synthetic' },
+  );
+
+  const rangeSource = {
+    kind: 'range' as const,
+    size: 24,
+    slice(start: number, end: number) {
+      const key = `${start}:${end}`;
+      sliceCalls.set(key, (sliceCalls.get(key) ?? 0) + 1);
+      return payload.subarray(start, end);
+    },
+  };
+
+  const res = await client.uploads.upload(rangeSource, {
+    filename: 'aimd.pdf',
+    mimeType: 'application/pdf',
+    partSizeBytes: 4,
+    concurrency: 4,
+    partMaxRetries: 2,
+  }).result;
+
+  assert.equal(res.fileId, 'file-aimd-ok');
+  // Part 1 slice (0..4) was reopened on retry
+  assert.equal(sliceCalls.get('0:4'), 2);
+  assert.equal(part1Failures, 1);
+  // After 429 dropped concurrency from 4 -> 2, newly dispatched parts respected the reduced limit
+  assert.ok(
+    maxConcurrentAfterThrottle <= 3,
+    `Expected post-429 concurrency to shrink below 4, observed peak=${maxConcurrentAfterThrottle}`,
+  );
+
+  // HTTP 409 on a numbered part MUST NEVER be retried
+  let conflictAttempts = 0;
+  const conflictClient = aloreClient(
+    {
+      baseURL: 'https://synthetic.invalid/ai/v1',
+      apiKey: 'sk-test',
+      minContract: '0.1.0-alpha.1',
+      maxRetries: 3,
+      fetch: async (url) => {
+        const path = new URL(String(url)).pathname;
+        if (path === '/ai/v1/uploads') {
+          return Response.json({
+            id: 'up-409',
+            object: 'upload',
+            bytes: 4,
+            created_at: 1,
+            expires_at: 999999,
+            filename: 'c.pdf',
+            purpose: 'assistants',
+            status: 'pending',
+          });
+        }
+        conflictAttempts += 1;
+        return new Response(
+          JSON.stringify({
+            type: 'conflict',
+            title: 'Conflict',
+            status: 409,
+            error: { type: 'conflict', message: 'part conflict', code: 'conflict', param: null },
+          }),
+          { status: 409, headers: { 'content-type': 'application/problem+json' } },
+        );
+      },
+    },
+    { orgRef: 'org-1', subjectRef: null, dataClass: 'synthetic' },
+  );
+
+  await assert.rejects(
+    () =>
+      conflictClient.uploads.upload(new Uint8Array([1, 2, 3, 4]), {
+        filename: 'c.pdf',
+        mimeType: 'application/pdf',
+        partMaxRetries: 3,
+      }).result,
+    AloreConflictError,
+  );
+  assert.equal(conflictAttempts, 1);
 });

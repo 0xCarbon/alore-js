@@ -6,9 +6,10 @@
     "x_alore": {
       "context": {
         "whole_scope": "off",
-        "prewarm": true
+        "prewarm": true,
+        "images": "none"
       },
-      "readiness": "best_effort"
+      "readiness": "answer_now"
     }
   }
 }

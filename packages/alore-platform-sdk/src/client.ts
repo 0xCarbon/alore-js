@@ -14,6 +14,12 @@ import {
   waitForFileReadiness,
 } from './files.js';
 import { assertIdempotencyKey, mergeHeaders } from './idempotency.js';
+import {
+  assertAloreMeta,
+  DEFAULT_META_CACHE_TTL_MS,
+  getMetaCacheEpoch,
+  resetMetaCache,
+} from './meta.js';
 import { assertCompatibleContract, isValidSemver } from './semver.js';
 import {
   createAloreTransport,
@@ -74,20 +80,7 @@ import {
   type VectorStoreSearchParams,
 } from './types.js';
 
-const DEFAULT_META_CACHE_TTL_MS = 60_000;
-
-/**
- * Registry of per-client cache invalidators so `resetMetaCache()` can clear caches in tests
- * without ever sharing cached `/meta` entries across clients, orgs, or credentials.
- */
-const activeMetaCacheResetters = new Set<() => void>();
-
-/** Clear all per-client `meta()` compatibility caches (useful in tests). */
-export function resetMetaCache(): void {
-  for (const reset of activeMetaCacheResetters) {
-    reset();
-  }
-}
+export { assertAloreMeta, getMetaCacheEpoch, resetMetaCache };
 
 /** Check whether a negotiated feature name (with optional `@rev`) is enabled in an `AloreMeta` response. */
 export function hasFeature(meta: AloreMeta, feature: string): boolean {
@@ -182,22 +175,6 @@ function validateConfig(cfg: AloreClientConfig): {
   };
 }
 
-export function assertAloreMeta(value: unknown): asserts value is AloreMeta {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new TypeError('Invalid GET /meta response: expected JSON object');
-  }
-  const record = value as Record<string, unknown>;
-  if (typeof record.contract !== 'string' || !isValidSemver(record.contract)) {
-    throw new TypeError(`Invalid GET /meta contract semver: ${String(record.contract)}`);
-  }
-  if (
-    !Array.isArray(record.features) ||
-    record.features.some((f) => typeof f !== 'string' || f.length === 0)
-  ) {
-    throw new TypeError('Invalid GET /meta features: expected array of non-empty strings');
-  }
-}
-
 function mergeRequiredFeatures(
   defaults: readonly string[],
   extra?: readonly string[],
@@ -225,18 +202,18 @@ export function aloreClient(cfg: AloreClientConfig, tenancy: TenancyContext): Al
 
   let cachedMeta: {
     scopeKey: string;
+    epoch: number;
     meta: AloreMeta;
     expiresAt: number;
     etag?: string;
   } | null = null;
   let observedFeaturesEtag: string | undefined;
-  let inflightMeta: Promise<AloreMeta> | null = null;
+  let inflightMeta: { epoch: number; promise: Promise<AloreMeta> } | null = null;
 
   const clearClientMetaCache = (): void => {
     cachedMeta = null;
     inflightMeta = null;
   };
-  activeMetaCacheResetters.add(clearClientMetaCache);
 
   const transport = createAloreTransport({
     baseURL: validated.baseURL,
@@ -732,20 +709,23 @@ export function aloreClient(cfg: AloreClientConfig, tenancy: TenancyContext): Al
 
     async meta(opts?: AloreMetaOptions): Promise<AloreMeta> {
       const now = Date.now();
+      const currentEpoch = getMetaCacheEpoch();
       if (
         !opts?.refresh &&
         cachedMeta &&
         cachedMeta.scopeKey === clientScopeKey &&
+        cachedMeta.epoch === currentEpoch &&
         now < cachedMeta.expiresAt
       ) {
         return { contract: cachedMeta.meta.contract, features: [...cachedMeta.meta.features] };
       }
 
-      if (!opts?.refresh && inflightMeta) {
-        const resolved = await inflightMeta;
+      if (!opts?.refresh && inflightMeta && inflightMeta.epoch === currentEpoch) {
+        const resolved = await inflightMeta.promise;
         return { contract: resolved.contract, features: [...resolved.features] };
       }
 
+      const requestEpoch = currentEpoch;
       const fetchMeta = (async (): Promise<AloreMeta> => {
         const response = await transport.requestRaw('/meta', {
           method: 'GET',
@@ -765,28 +745,31 @@ export function aloreClient(cfg: AloreClientConfig, tenancy: TenancyContext): Al
         assertCompatibleContract(res.contract, validated.minContract, validated.maxContract);
         const snapshot: AloreMeta = { contract: res.contract, features: [...res.features] };
 
-        const defaultExpiry = Date.now() + validated.metaCacheTtlMs;
-        const expiresAt =
-          grantExpiryMs !== undefined ? Math.min(defaultExpiry, grantExpiryMs) : defaultExpiry;
-        const etag = response.headers.get('alore-features-etag')?.trim() ?? observedFeaturesEtag;
-        cachedMeta = {
-          scopeKey: clientScopeKey,
-          meta: snapshot,
-          expiresAt,
-          etag,
-        };
+        if (getMetaCacheEpoch() === requestEpoch) {
+          const defaultExpiry = Date.now() + validated.metaCacheTtlMs;
+          const expiresAt =
+            grantExpiryMs !== undefined ? Math.min(defaultExpiry, grantExpiryMs) : defaultExpiry;
+          const etag = response.headers.get('alore-features-etag')?.trim() ?? observedFeaturesEtag;
+          cachedMeta = {
+            scopeKey: clientScopeKey,
+            epoch: requestEpoch,
+            meta: snapshot,
+            expiresAt,
+            etag,
+          };
+        }
         return snapshot;
       })();
 
       if (!opts?.refresh) {
-        inflightMeta = fetchMeta;
+        inflightMeta = { epoch: requestEpoch, promise: fetchMeta };
       }
 
       try {
         const snapshot = await fetchMeta;
         return { contract: snapshot.contract, features: [...snapshot.features] };
       } finally {
-        if (inflightMeta === fetchMeta) {
+        if (inflightMeta?.promise === fetchMeta) {
           inflightMeta = null;
         }
       }

@@ -196,6 +196,15 @@ export function createBlake3WorkerClient(
 
         const onError = (errEvent: unknown) => {
           cleanup();
+          // Terminate and clear dead worker so subsequent hash() calls spawn a clean instance.
+          try {
+            activeWorker.terminate();
+          } catch {
+            // ignore termination errors on already crashed workers
+          }
+          if (worker === activeWorker) {
+            worker = null;
+          }
           const detail =
             errEvent && typeof errEvent === 'object' && 'message' in errEvent
               ? String((errEvent as { message?: unknown }).message)

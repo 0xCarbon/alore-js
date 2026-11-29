@@ -6,6 +6,7 @@
 import { AloreProtocolError } from './errors.js';
 import {
   buildFilePagesPath,
+  DEFAULT_MAX_STREAM_BUFFER_BYTES,
   DEFAULT_UPLOAD_CONCURRENCY,
   DEFAULT_UPLOAD_PART_BYTES,
   fetchFileReadiness,
@@ -18,6 +19,12 @@ import {
   waitForFileReadiness,
 } from './files.js';
 import { mergeHeaders } from './idempotency.js';
+import {
+  assertAloreMeta,
+  DEFAULT_META_CACHE_TTL_MS,
+  getMetaCacheEpoch,
+  resetMetaCache,
+} from './meta.js';
 import { assertCompatibleContract, isValidSemver } from './semver.js';
 import { createAloreTransport } from './transport.js';
 import {
@@ -68,6 +75,8 @@ export interface AloreBrowserClientConfig {
   minContract: string;
   /** Optional explicit upper contract semver bound. */
   maxContract?: string;
+  /** Per-client `/meta` cache TTL in milliseconds (default: 60_000 ms). */
+  metaCacheTtlMs?: number;
   subjectHeaderMode?: SubjectHeaderMode;
   timeout?: number;
   maxRetries?: number;
@@ -172,11 +181,35 @@ export function aloreBrowserClient(
   if (cfg.maxContract !== undefined && !isValidSemver(cfg.maxContract)) {
     throw new TypeError(`Invalid maxContract semver: ${String(cfg.maxContract)}`);
   }
+  const metaCacheTtlMs = cfg.metaCacheTtlMs ?? DEFAULT_META_CACHE_TTL_MS;
+  if (
+    typeof metaCacheTtlMs !== 'number' ||
+    !Number.isFinite(metaCacheTtlMs) ||
+    metaCacheTtlMs < 0
+  ) {
+    throw new RangeError(
+      'AloreBrowserClientConfig.metaCacheTtlMs must be a non-negative finite number',
+    );
+  }
 
   const tenancyHeaders = buildTenancyHeaders(tenancy, {
     subjectHeaderMode: cfg.subjectHeaderMode,
   });
   const frozenTenancy = Object.freeze({ ...tenancy });
+
+  let cachedMeta: {
+    epoch: number;
+    meta: AloreMeta;
+    expiresAt: number;
+    etag?: string;
+  } | null = null;
+  let observedFeaturesEtag: string | undefined;
+  let inflightMeta: { epoch: number; promise: Promise<AloreMeta> } | null = null;
+
+  const clearClientMetaCache = (): void => {
+    cachedMeta = null;
+    inflightMeta = null;
+  };
 
   const transport = createAloreTransport({
     baseURL,
@@ -188,6 +221,15 @@ export function aloreBrowserClient(
     maxRetries: cfg.maxRetries,
     timeout: cfg.timeout,
     fetch: cfg.fetch,
+    onFeaturesEtag(etag) {
+      if (observedFeaturesEtag !== undefined && observedFeaturesEtag !== etag) {
+        clearClientMetaCache();
+      }
+      observedFeaturesEtag = etag;
+    },
+    onFeatureUnsupported() {
+      clearClientMetaCache();
+    },
   });
 
   return {
@@ -267,19 +309,66 @@ export function aloreBrowserClient(
       },
     },
     async meta(opts) {
-      const res = await transport.requestJson<unknown>('/meta', { method: 'GET', ...opts });
+      const now = Date.now();
+      const currentEpoch = getMetaCacheEpoch();
       if (
-        !res ||
-        typeof res !== 'object' ||
-        Array.isArray(res) ||
-        typeof (res as Record<string, unknown>).contract !== 'string' ||
-        !Array.isArray((res as Record<string, unknown>).features)
+        !opts?.refresh &&
+        cachedMeta &&
+        cachedMeta.epoch === currentEpoch &&
+        now < cachedMeta.expiresAt
       ) {
-        throw new AloreProtocolError('invalid_meta', 'GET /meta returned invalid payload.');
+        return { contract: cachedMeta.meta.contract, features: [...cachedMeta.meta.features] };
       }
-      const meta = res as AloreMeta;
-      assertCompatibleContract(meta.contract, cfg.minContract, cfg.maxContract);
-      return { contract: meta.contract, features: [...meta.features] };
+
+      if (!opts?.refresh && inflightMeta && inflightMeta.epoch === currentEpoch) {
+        const resolved = await inflightMeta.promise;
+        return { contract: resolved.contract, features: [...resolved.features] };
+      }
+
+      const requestEpoch = currentEpoch;
+      const fetchMeta = (async (): Promise<AloreMeta> => {
+        const response = await transport.requestRaw('/meta', {
+          method: 'GET',
+          headers: opts?.headers,
+          signal: opts?.signal,
+          timeout: opts?.timeout,
+          maxRetries: opts?.maxRetries,
+        });
+        const text = await response.text();
+        let res: unknown;
+        try {
+          res = JSON.parse(text);
+        } catch {
+          throw new AloreProtocolError('invalid_meta_json', 'GET /meta returned invalid JSON.');
+        }
+        assertAloreMeta(res);
+        assertCompatibleContract(res.contract, cfg.minContract, cfg.maxContract);
+        const snapshot: AloreMeta = { contract: res.contract, features: [...res.features] };
+
+        if (getMetaCacheEpoch() === requestEpoch) {
+          const etag = response.headers.get('alore-features-etag')?.trim() ?? observedFeaturesEtag;
+          cachedMeta = {
+            epoch: requestEpoch,
+            meta: snapshot,
+            expiresAt: Date.now() + metaCacheTtlMs,
+            etag,
+          };
+        }
+        return snapshot;
+      })();
+
+      if (!opts?.refresh) {
+        inflightMeta = { epoch: requestEpoch, promise: fetchMeta };
+      }
+
+      try {
+        const snapshot = await fetchMeta;
+        return { contract: snapshot.contract, features: [...snapshot.features] };
+      } finally {
+        if (inflightMeta?.promise === fetchMeta) {
+          inflightMeta = null;
+        }
+      }
     },
   };
 }
@@ -287,6 +376,7 @@ export function aloreBrowserClient(
 export {
   convertOffsetToUtf16,
   createTurnReducer,
+  DEFAULT_MAX_STREAM_BUFFER_BYTES,
   DEFAULT_UPLOAD_CONCURRENCY,
   DEFAULT_UPLOAD_PART_BYTES,
   extractAssistantsAnswerExtension,
@@ -294,6 +384,7 @@ export {
   normalizeCitations,
   parseSSEStream,
   redeemUploadGrant,
+  resetMetaCache,
 };
 export {
   AloreConflictError,

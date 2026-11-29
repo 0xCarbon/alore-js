@@ -29,8 +29,10 @@ import {
 
 export const DEFAULT_UPLOAD_PART_BYTES = 8 * 1024 * 1024; // 8 MiB aligned BLAKE3 subtree size
 export const DEFAULT_UPLOAD_CONCURRENCY = 4;
-const MIN_AIMD_CONCURRENCY = 2;
+export const DEFAULT_MAX_STREAM_BUFFER_BYTES = 64 * 1024 * 1024; // 64 MiB cap for unsized streams
+const MIN_AIMD_CONCURRENCY = 1;
 const MAX_UPLOAD_CONCURRENCY = 8;
+const DEFAULT_PART_MAX_RETRIES = 3;
 
 const FILE_STATUS_SET = new Set<string>(ALORE_FILE_STATUSES);
 const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
@@ -594,7 +596,7 @@ export async function redeemUploadGrant(
   }
   const session = await transport.requestJson<UploadSession>('/uploads', {
     method: 'POST',
-    headers: { 'X-Alore-Grant': params.createGrant },
+    grantOverride: params.createGrant,
     idempotencyKey: params.idempotencyKey,
     signal: params.signal,
     body: {
@@ -663,19 +665,27 @@ export function startResumableUpload(
   if (!Number.isSafeInteger(partSizeBytes) || partSizeBytes <= 0) {
     throw new RangeError('partSizeBytes must be a positive safe integer');
   }
+  const maxStreamBufferBytes = opts.maxStreamBufferBytes ?? DEFAULT_MAX_STREAM_BUFFER_BYTES;
+  if (!Number.isSafeInteger(maxStreamBufferBytes) || maxStreamBufferBytes <= 0) {
+    throw new RangeError('maxStreamBufferBytes must be a positive safe integer');
+  }
+  const partMaxRetries = opts.partMaxRetries ?? DEFAULT_PART_MAX_RETRIES;
+  if (!Number.isSafeInteger(partMaxRetries) || partMaxRetries < 0) {
+    throw new RangeError('partMaxRetries must be a non-negative safe integer');
+  }
   const initialConcurrency = Math.min(
     MAX_UPLOAD_CONCURRENCY,
     Math.max(1, opts.concurrency ?? DEFAULT_UPLOAD_CONCURRENCY),
   );
 
   const localAbort = new AbortController();
+  let onOuterAbort: (() => void) | undefined;
   if (opts.signal) {
     if (opts.signal.aborted) {
       localAbort.abort(opts.signal.reason);
     } else {
-      opts.signal.addEventListener('abort', () => localAbort.abort(opts.signal?.reason), {
-        once: true,
-      });
+      onOuterAbort = () => localAbort.abort(opts.signal?.reason);
+      opts.signal.addEventListener('abort', onOuterAbort, { once: true });
     }
   }
 
@@ -710,6 +720,13 @@ export function startResumableUpload(
     }
   }
 
+  function computePartBackoffMs(err: AloreProblemError, attempt: number): number {
+    if (err.retryAfterMs !== undefined && Number.isFinite(err.retryAfterMs)) {
+      return Math.min(5000, Math.max(0, err.retryAfterMs));
+    }
+    return Math.min(2000, 50 * 2 ** attempt);
+  }
+
   async function uploadSinglePart(
     uploadId: string,
     partNumber: number,
@@ -722,6 +739,7 @@ export function startResumableUpload(
         method: 'POST',
         headers: { 'X-Alore-Part-Number': String(partNumber) },
         rawBody: form,
+        maxRetries: 0, // AIMD part coordinator owns transient 429/503 retries and slice reopening.
         signal: localAbort.signal,
         authorizationOverride: authHeaderForUpload(),
       }),
@@ -776,57 +794,20 @@ export function startResumableUpload(
     };
   }
 
-  async function run(): Promise<{ uploadId: string; fileId: string; file?: AloreFileObject }> {
-    const purpose = opts.purpose ?? 'assistants';
-
-    // One-shot stream path: sequential chunking under bounded buffer, no rewind.
-    if (isStreamSource(source)) {
-      const chunks: Uint8Array[] = [];
-      let totalSize = 0;
-      const reader = source.stream.getReader();
-      try {
-        for (;;) {
-          if (localAbort.signal.aborted) {
-            throw localAbort.signal.reason ?? new DOMException('Aborted', 'AbortError');
-          }
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value && value.byteLength > 0) {
-            chunks.push(value);
-            totalSize += value.byteLength;
-          }
-        }
-      } finally {
-        reader.releaseLock();
-      }
-      const declaredBytes = source.size ?? totalSize;
-      if (declaredBytes !== totalSize) {
-        throw new AloreProtocolError(
-          'stream_length_mismatch',
-          `Stream yielded ${totalSize} bytes but declared size ${declaredBytes}.`,
-        );
-      }
-      const merged = new Uint8Array(totalSize);
-      let pos = 0;
-      for (const c of chunks) {
-        merged.set(c, pos);
-        pos += c.byteLength;
-      }
-      return runRewindable(merged, purpose);
-    }
-
-    return runRewindable(source, purpose);
-  }
-
-  async function runRewindable(
-    rewindable: Blob | Uint8Array | RangeUploadSource,
+  async function openOrResumeSession(
+    totalBytes: number,
     purpose: string,
-  ): Promise<{ uploadId: string; fileId: string; file?: AloreFileObject }> {
-    const totalBytes = getRewindableSize(rewindable);
-    if (totalBytes === null || !Number.isSafeInteger(totalBytes) || totalBytes < 0) {
-      throw new TypeError('UploadSource must provide a non-negative safe integer byte size');
-    }
-
+  ): Promise<
+    | {
+        completed: true;
+        result: { uploadId: string; fileId: string; file?: AloreFileObject };
+      }
+    | {
+        completed: false;
+        session: UploadSession;
+        ackedByOrdinal: Map<number, UploadReceivedPart>;
+      }
+  > {
     let session: UploadSession;
     const ackedByOrdinal = new Map<number, UploadReceivedPart>();
 
@@ -847,9 +828,12 @@ export function startResumableUpload(
           );
         }
         return {
-          uploadId: session.id,
-          fileId: existingFileId,
-          ...(session.file ? { file: session.file } : {}),
+          completed: true,
+          result: {
+            uploadId: session.id,
+            fileId: existingFileId,
+            ...(session.file ? { file: session.file } : {}),
+          },
         };
       }
       if (session.status !== 'pending') {
@@ -903,6 +887,213 @@ export function startResumableUpload(
       resolveUploadId(session.id);
     }
 
+    return { completed: false, session, ackedByOrdinal };
+  }
+
+  async function uploadBufferPartWithRetry(
+    uploadId: string,
+    ordinal: number,
+    bytes: Uint8Array,
+  ): Promise<string> {
+    let attempt = 0;
+    for (;;) {
+      if (localAbort.signal.aborted) {
+        throw localAbort.signal.reason ?? new DOMException('Aborted', 'AbortError');
+      }
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      const blob = new Blob([copy], { type: opts.mimeType });
+      try {
+        return await uploadSinglePart(uploadId, ordinal, blob);
+      } catch (err) {
+        const isTransient =
+          err instanceof AloreProblemError && (err.status === 429 || err.status === 503);
+        if (!isTransient || attempt >= partMaxRetries) {
+          throw err;
+        }
+        const backoffMs = computePartBackoffMs(err, attempt);
+        attempt += 1;
+        await sleepAbortable(backoffMs, localAbort.signal);
+      }
+    }
+  }
+
+  async function runSizedStream(
+    streamSource: StreamUploadSource,
+    declaredBytes: number,
+    purpose: string,
+  ): Promise<{ uploadId: string; fileId: string; file?: AloreFileObject }> {
+    if (!Number.isSafeInteger(declaredBytes) || declaredBytes < 0) {
+      throw new TypeError('StreamUploadSource.size must be a non-negative safe integer');
+    }
+
+    const opened = await openOrResumeSession(declaredBytes, purpose);
+    if (opened.completed) {
+      return opened.result;
+    }
+    const { session, ackedByOrdinal } = opened;
+    const totalParts = Math.max(1, Math.ceil(declaredBytes / partSizeBytes));
+    const orderedPartIds: string[] = [];
+    let uploadedBytes = 0;
+    let totalStreamed = 0;
+    let nextOrdinal = 1;
+
+    // Single bounded accumulator of at most `partSizeBytes` bytes — keeps peak memory O(partSizeBytes).
+    let pendingChunks: Uint8Array[] = [];
+    let pendingLength = 0;
+
+    const flushPart = async (partBytes: Uint8Array): Promise<void> => {
+      const ordinal = nextOrdinal;
+      nextOrdinal += 1;
+      const existing = ackedByOrdinal.get(ordinal);
+      if (existing && existing.bytes === partBytes.byteLength) {
+        orderedPartIds.push(existing.part_id);
+        uploadedBytes += existing.bytes;
+      } else {
+        const partId = await uploadBufferPartWithRetry(session.id, ordinal, partBytes);
+        orderedPartIds.push(partId);
+        uploadedBytes += partBytes.byteLength;
+      }
+      opts.onProgress?.({
+        uploadId: session.id,
+        uploadedBytes,
+        totalBytes: declaredBytes,
+        completedParts: orderedPartIds.length,
+        totalParts,
+      });
+    };
+
+    const mergePendingWithPrefix = (prefix: Uint8Array): Uint8Array => {
+      const combined = new Uint8Array(pendingLength + prefix.byteLength);
+      let offset = 0;
+      for (const piece of pendingChunks) {
+        combined.set(piece, offset);
+        offset += piece.byteLength;
+      }
+      if (prefix.byteLength > 0) {
+        combined.set(prefix, offset);
+      }
+      pendingChunks = [];
+      pendingLength = 0;
+      return combined;
+    };
+
+    const reader = streamSource.stream.getReader();
+    try {
+      for (;;) {
+        if (localAbort.signal.aborted) {
+          throw localAbort.signal.reason ?? new DOMException('Aborted', 'AbortError');
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          totalStreamed += value.byteLength;
+          if (totalStreamed > declaredBytes) {
+            await reader.cancel().catch(() => {});
+            throw new AloreProtocolError(
+              'stream_length_mismatch',
+              `Stream yielded more than declared size ${declaredBytes} bytes.`,
+            );
+          }
+
+          let cursor = 0;
+          while (cursor < value.byteLength) {
+            const remainingInChunk = value.byteLength - cursor;
+            const needed = partSizeBytes - pendingLength;
+            if (remainingInChunk >= needed) {
+              const slice = value.subarray(cursor, cursor + needed);
+              cursor += needed;
+              const partBytes = pendingLength > 0 ? mergePendingWithPrefix(slice) : slice;
+              await flushPart(partBytes);
+            } else {
+              const tail = value.subarray(cursor);
+              pendingChunks.push(tail);
+              pendingLength += tail.byteLength;
+              cursor = value.byteLength;
+            }
+          }
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    if (totalStreamed !== declaredBytes) {
+      throw new AloreProtocolError(
+        'stream_length_mismatch',
+        `Stream yielded ${totalStreamed} bytes but declared size ${declaredBytes}.`,
+      );
+    }
+
+    if (pendingLength > 0) {
+      await flushPart(mergePendingWithPrefix(new Uint8Array(0)));
+    } else if (declaredBytes === 0 && orderedPartIds.length === 0) {
+      await flushPart(new Uint8Array(0));
+    }
+
+    return completeSession(session.id, orderedPartIds);
+  }
+
+  async function run(): Promise<{ uploadId: string; fileId: string; file?: AloreFileObject }> {
+    const purpose = opts.purpose ?? 'assistants';
+
+    if (isStreamSource(source)) {
+      if (source.size !== undefined) {
+        return runSizedStream(source, source.size, purpose);
+      }
+      // Unsized one-shot stream: enforce explicit upper cap so memory stays bounded.
+      const chunks: Uint8Array[] = [];
+      let totalSize = 0;
+      const reader = source.stream.getReader();
+      try {
+        for (;;) {
+          if (localAbort.signal.aborted) {
+            throw localAbort.signal.reason ?? new DOMException('Aborted', 'AbortError');
+          }
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            if (totalSize + value.byteLength > maxStreamBufferBytes) {
+              await reader.cancel().catch(() => {});
+              throw new AloreProtocolError(
+                'stream_buffer_limit_exceeded',
+                `Unsized stream exceeded maxStreamBufferBytes (${maxStreamBufferBytes} bytes); provide StreamUploadSource.size or use a rewindable RangeUploadSource/Blob.`,
+              );
+            }
+            chunks.push(value);
+            totalSize += value.byteLength;
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      const merged = new Uint8Array(totalSize);
+      let pos = 0;
+      for (const c of chunks) {
+        merged.set(c, pos);
+        pos += c.byteLength;
+      }
+      return runRewindable(merged, purpose);
+    }
+
+    return runRewindable(source, purpose);
+  }
+
+  async function runRewindable(
+    rewindable: Blob | Uint8Array | RangeUploadSource,
+    purpose: string,
+  ): Promise<{ uploadId: string; fileId: string; file?: AloreFileObject }> {
+    const totalBytes = getRewindableSize(rewindable);
+    if (totalBytes === null || !Number.isSafeInteger(totalBytes) || totalBytes < 0) {
+      throw new TypeError('UploadSource must provide a non-negative safe integer byte size');
+    }
+
+    const opened = await openOrResumeSession(totalBytes, purpose);
+    if (opened.completed) {
+      return opened.result;
+    }
+    const { session, ackedByOrdinal } = opened;
+
     const totalParts = Math.max(1, Math.ceil(totalBytes / partSizeBytes));
     const partIdsByOrdinal = new Map<number, string>();
     const missingOrdinals: number[] = [];
@@ -923,53 +1114,136 @@ export function startResumableUpload(
 
     let currentConcurrency = Math.min(initialConcurrency, Math.max(1, missingOrdinals.length));
     let consecutiveOk = 0;
-    let cursor = 0;
+    let inFlight = 0;
+    let fatalError: unknown = null;
+    let hasFatalError = false;
+    const waiters: Array<() => void> = [];
 
-    const worker = async (): Promise<void> => {
-      for (;;) {
-        if (localAbort.signal.aborted) {
-          throw localAbort.signal.reason ?? new DOMException('Aborted', 'AbortError');
+    const notifyWaiters = (): void => {
+      while (
+        waiters.length > 0 &&
+        (hasFatalError || localAbort.signal.aborted || inFlight < currentConcurrency)
+      ) {
+        const wake = waiters.shift();
+        wake?.();
+      }
+    };
+
+    const onLocalAbort = (): void => {
+      notifyWaiters();
+    };
+    localAbort.signal.addEventListener('abort', onLocalAbort, { once: true });
+
+    const acquireSlot = async (): Promise<void> => {
+      while (!hasFatalError && !localAbort.signal.aborted && inFlight >= currentConcurrency) {
+        await new Promise<void>((resolve) => {
+          waiters.push(resolve);
+        });
+      }
+      if (localAbort.signal.aborted) {
+        throw localAbort.signal.reason ?? new DOMException('Aborted', 'AbortError');
+      }
+      if (hasFatalError) {
+        throw fatalError;
+      }
+      inFlight += 1;
+    };
+
+    const releaseSlot = (): void => {
+      inFlight = Math.max(0, inFlight - 1);
+      notifyWaiters();
+    };
+
+    const uploadOrdinalWithAimd = async (ordinal: number): Promise<void> => {
+      const start = (ordinal - 1) * partSizeBytes;
+      const end = Math.min(totalBytes, start + partSizeBytes);
+      let attempt = 0;
+      let holdingSlot = true;
+
+      try {
+        for (;;) {
+          if (localAbort.signal.aborted) {
+            throw localAbort.signal.reason ?? new DOMException('Aborted', 'AbortError');
+          }
+          const blob = await readSliceAsBlob(rewindable, start, end, opts.mimeType);
+          try {
+            const partId = await uploadSinglePart(session.id, ordinal, blob);
+            partIdsByOrdinal.set(ordinal, partId);
+            uploadedBytes += end - start;
+            consecutiveOk += 1;
+            if (consecutiveOk >= 2 && currentConcurrency < initialConcurrency) {
+              currentConcurrency += 1;
+              consecutiveOk = 0;
+              notifyWaiters();
+            }
+            opts.onProgress?.({
+              uploadId: session.id,
+              uploadedBytes,
+              totalBytes,
+              completedParts: partIdsByOrdinal.size,
+              totalParts,
+            });
+            return;
+          } catch (err) {
+            const isTransient =
+              err instanceof AloreProblemError && (err.status === 429 || err.status === 503);
+            if (isTransient) {
+              consecutiveOk = 0;
+              currentConcurrency = Math.max(
+                MIN_AIMD_CONCURRENCY,
+                Math.floor(currentConcurrency / 2),
+              );
+              if (attempt < partMaxRetries) {
+                const backoffMs = computePartBackoffMs(err, attempt);
+                attempt += 1;
+                holdingSlot = false;
+                releaseSlot();
+                await sleepAbortable(backoffMs, localAbort.signal);
+                await acquireSlot();
+                holdingSlot = true;
+              } else {
+                throw err;
+              }
+            } else {
+              throw err;
+            }
+          }
         }
-        const idx = cursor;
-        if (idx >= missingOrdinals.length) return;
-        cursor += 1;
-
-        const ordinal = missingOrdinals[idx]!;
-        const start = (ordinal - 1) * partSizeBytes;
-        const end = Math.min(totalBytes, start + partSizeBytes);
-        const blob = await readSliceAsBlob(rewindable, start, end, opts.mimeType);
-        try {
-          const partId = await uploadSinglePart(session.id, ordinal, blob);
-          partIdsByOrdinal.set(ordinal, partId);
-          uploadedBytes += end - start;
-          consecutiveOk += 1;
-          if (consecutiveOk >= 2 && currentConcurrency < initialConcurrency) {
-            currentConcurrency += 1;
-            consecutiveOk = 0;
-          }
-          opts.onProgress?.({
-            uploadId: session.id,
-            uploadedBytes,
-            totalBytes,
-            completedParts: partIdsByOrdinal.size,
-            totalParts,
-          });
-        } catch (err) {
-          if (err instanceof AloreProblemError && (err.status === 429 || err.status === 503)) {
-            consecutiveOk = 0;
-            currentConcurrency = Math.max(MIN_AIMD_CONCURRENCY, Math.floor(currentConcurrency / 2));
-          }
-          throw err;
+      } catch (err) {
+        if (!hasFatalError) {
+          hasFatalError = true;
+          fatalError = err;
+          notifyWaiters();
+        }
+        throw err;
+      } finally {
+        if (holdingSlot) {
+          releaseSlot();
         }
       }
     };
 
-    const workers: Promise<void>[] = [];
-    const poolSize = Math.min(currentConcurrency, missingOrdinals.length);
-    for (let i = 0; i < poolSize; i += 1) {
-      workers.push(worker());
+    try {
+      const activeTasks: Promise<void>[] = [];
+      try {
+        for (const ordinal of missingOrdinals) {
+          await acquireSlot();
+          const task = uploadOrdinalWithAimd(ordinal);
+          task.catch(() => {});
+          activeTasks.push(task);
+        }
+      } finally {
+        await Promise.allSettled(activeTasks);
+      }
+      if (hasFatalError) {
+        throw fatalError;
+      }
+      if (localAbort.signal.aborted) {
+        throw localAbort.signal.reason ?? new DOMException('Aborted', 'AbortError');
+      }
+    } finally {
+      localAbort.signal.removeEventListener('abort', onLocalAbort);
     }
-    await Promise.all(workers);
 
     const orderedPartIds: string[] = [];
     for (let ordinal = 1; ordinal <= totalParts; ordinal += 1) {
@@ -986,12 +1260,18 @@ export function startResumableUpload(
     return completeSession(session.id, orderedPartIds);
   }
 
-  const result = run().catch((err) => {
-    if (!activeUploadId) {
-      rejectUploadId(err);
-    }
-    throw err;
-  });
+  const result = run()
+    .catch((err) => {
+      if (!activeUploadId) {
+        rejectUploadId(err);
+      }
+      throw err;
+    })
+    .finally(() => {
+      if (onOuterAbort && opts.signal) {
+        opts.signal.removeEventListener('abort', onOuterAbort);
+      }
+    });
 
   return {
     uploadIdPromise,

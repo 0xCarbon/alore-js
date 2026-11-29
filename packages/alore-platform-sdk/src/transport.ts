@@ -135,12 +135,26 @@ export function classifyRetryPolicy(params: {
     return { allowTransientRetry: false, reason: 'non_retryable_create_or_submit' };
   }
 
+  // Numbered upload part writes (`X-Alore-Part-Number`) are idempotent per ordinal when body is replayable.
+  if (
+    method === 'POST' &&
+    /^\/uploads\/[^/]+\/parts$/.test(path) &&
+    params.headers.has('x-alore-part-number')
+  ) {
+    return { allowTransientRetry: true, reason: 'numbered_upload_part' };
+  }
+
   const key = params.headers.get('idempotency-key');
   if (key && key.trim().length > 0) {
     return { allowTransientRetry: true, reason: 'keyed_post_or_patch' };
   }
 
   return { allowTransientRetry: false, reason: 'unkeyed_non_idempotent_method' };
+}
+
+function isNonReplayableBody(body: FetchBody | null | undefined): boolean {
+  if (body == null || typeof body !== 'object') return false;
+  return 'getReader' in body || Symbol.asyncIterator in body;
 }
 
 function sleepWithSignal(ms: number, signal?: AbortSignal | null): Promise<void> {
@@ -208,6 +222,8 @@ export interface TransportRequestOptions extends AloreRequestOptions {
   isStreaming?: boolean;
   /** Optional explicit bearer/upload-token override (used by upload session credentials). */
   authorizationOverride?: string;
+  /** Optional explicit one-use `X-Alore-Grant` override (used by `redeemUploadGrant`). */
+  grantOverride?: string;
 }
 
 export interface AloreTransport {
@@ -299,6 +315,7 @@ export function createAloreTransport(cfg: TransportConfig): AloreTransport {
   async function applyAuthAndTenancy(
     headers: Headers,
     authorizationOverride?: string,
+    grantOverride?: string,
   ): Promise<void> {
     // Strip any caller-provided reserved tenancy headers before injecting bound tenancy.
     for (const reserved of RESERVED_TENANCY_HEADERS) {
@@ -308,8 +325,19 @@ export function createAloreTransport(cfg: TransportConfig): AloreTransport {
       headers.set(k, v);
     }
 
+    if (grantOverride !== undefined) {
+      if (grantOverride.trim().length === 0 || /[\r\n]/.test(grantOverride)) {
+        throw new TypeError('grantOverride must be a non-empty single-line string');
+      }
+      headers.delete('x-api-key');
+      headers.delete('authorization');
+      headers.set('X-Alore-Grant', grantOverride);
+      return;
+    }
+
     if (authorizationOverride) {
       headers.delete('x-api-key');
+      headers.delete('x-alore-grant');
       headers.set('Authorization', authorizationOverride);
       return;
     }
@@ -345,6 +373,7 @@ export function createAloreTransport(cfg: TransportConfig): AloreTransport {
       isStreaming?: boolean;
       requireFeatures?: readonly string[];
       authorizationOverride?: string;
+      grantOverride?: string;
       throwOnAloreProblem: boolean;
       timeout?: number;
     },
@@ -362,7 +391,7 @@ export function createAloreTransport(cfg: TransportConfig): AloreTransport {
     }
 
     mergeRequireFeaturesHeader(headers, control.requireFeatures);
-    await applyAuthAndTenancy(headers, control.authorizationOverride);
+    await applyAuthAndTenancy(headers, control.authorizationOverride, control.grantOverride);
 
     const idemKey = headers.get('idempotency-key');
     if (idemKey !== null) {
@@ -376,9 +405,11 @@ export function createAloreTransport(cfg: TransportConfig): AloreTransport {
       allowLegacyFromUrlRetry: control.allowLegacyFromUrlRetry,
       isStreaming: control.isStreaming,
     });
-    const maxRetries = decision.allowTransientRetry
-      ? Math.max(0, control.maxRetries ?? defaultMaxRetries)
-      : 0;
+    const bodyIsNonReplayable = isNonReplayableBody(init.body);
+    const maxRetries =
+      decision.allowTransientRetry && !bodyIsNonReplayable
+        ? Math.max(0, control.maxRetries ?? defaultMaxRetries)
+        : 0;
 
     let attempt = 0;
     for (;;) {
@@ -386,17 +417,15 @@ export function createAloreTransport(cfg: TransportConfig): AloreTransport {
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
       let combinedController: AbortController | undefined;
       let effectiveSignal = init.signal ?? undefined;
+      let onCallerAbort: (() => void) | undefined;
 
       if (timeoutMs !== undefined && timeoutMs > 0) {
         combinedController = new AbortController();
         if (init.signal?.aborted) {
           combinedController.abort(init.signal.reason);
         } else {
-          init.signal?.addEventListener(
-            'abort',
-            () => combinedController?.abort(init.signal?.reason),
-            { once: true },
-          );
+          onCallerAbort = () => combinedController?.abort(init.signal?.reason);
+          init.signal?.addEventListener('abort', onCallerAbort, { once: true });
           timeoutId = setTimeout(
             () => combinedController?.abort(new DOMException('Request timed out', 'TimeoutError')),
             timeoutMs,
@@ -414,16 +443,10 @@ export function createAloreTransport(cfg: TransportConfig): AloreTransport {
           headers,
           signal: effectiveSignal,
         };
-        if (
-          fetchInit.body != null &&
-          typeof fetchInit.body === 'object' &&
-          ('getReader' in fetchInit.body || Symbol.asyncIterator in fetchInit.body) &&
-          fetchInit.duplex === undefined
-        ) {
+        if (bodyIsNonReplayable && fetchInit.duplex === undefined) {
           fetchInit.duplex = 'half';
         }
         const response = await baseFetch(urlString, fetchInit);
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
 
         inspectPassiveHeaders(response.headers);
 
@@ -453,7 +476,6 @@ export function createAloreTransport(cfg: TransportConfig): AloreTransport {
           });
         }
       } catch (err) {
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
         if (
           err instanceof AloreProblemError ||
           err instanceof AloreProtocolError ||
@@ -466,6 +488,11 @@ export function createAloreTransport(cfg: TransportConfig): AloreTransport {
           shouldRetry = true;
         } else {
           throw err;
+        }
+      } finally {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+        if (onCallerAbort) {
+          init.signal?.removeEventListener('abort', onCallerAbort);
         }
       }
 
@@ -555,6 +582,7 @@ export function createAloreTransport(cfg: TransportConfig): AloreTransport {
         isStreaming: opts.isStreaming,
         requireFeatures: opts.requireFeatures,
         authorizationOverride: opts.authorizationOverride,
+        grantOverride: opts.grantOverride,
         throwOnAloreProblem: true,
         timeout: opts.timeout,
       },

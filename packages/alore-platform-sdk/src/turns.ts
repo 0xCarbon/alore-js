@@ -790,8 +790,10 @@ export function normalizeCitations<TFile = unknown>(
 }
 
 /**
- * Extract Assistants top-level `x_alore.answer` extension with unified
- * `calls: { answer, retry, regen, repair, final }` (never reads from 512-char `message.metadata`).
+ * Extract Assistants / Responses top-level `x_alore.answer` extension with canonical fields
+ * (`mode`, `context_source`, `scope { pending, searched }`, `rerank`, `effort`, `effort_source`,
+ * `calls { answer, retry, regen, repair, final }`, `actions[]`, `evidence_file_ids[]`).
+ * Never reads from 512-char `message.metadata`.
  */
 export function extractAssistantsAnswerExtension(
   messageOrRun: unknown,
@@ -813,11 +815,70 @@ export function extractAssistantsAnswerExtension(
       );
     }
   }
+
+  let scope: AssistantsAnswerExtension['scope'];
+  if (answer.scope !== undefined) {
+    if (
+      !isPlainObject(answer.scope) ||
+      typeof answer.scope.pending !== 'number' ||
+      !Number.isInteger(answer.scope.pending) ||
+      answer.scope.pending < 0 ||
+      typeof answer.scope.searched !== 'number' ||
+      !Number.isInteger(answer.scope.searched) ||
+      answer.scope.searched < 0
+    ) {
+      throw new AloreProtocolError(
+        'invalid_assistants_answer_scope',
+        'x_alore.answer.scope must carry non-negative integer pending and searched counts.',
+      );
+    }
+    scope = { pending: answer.scope.pending, searched: answer.scope.searched };
+  }
+
+  let actions: AssistantsAnswerExtension['actions'];
+  if (answer.actions !== undefined) {
+    if (!Array.isArray(answer.actions)) {
+      throw new AloreProtocolError(
+        'invalid_assistants_answer_actions',
+        'x_alore.answer.actions must be an array.',
+      );
+    }
+    actions = answer.actions.map((entry, idx) => {
+      if (!isPlainObject(entry) || typeof entry.type !== 'string' || entry.type.length === 0) {
+        throw new AloreProtocolError(
+          'invalid_assistants_answer_action',
+          `x_alore.answer.actions[${idx}] must be an object with non-empty string "type".`,
+        );
+      }
+      return {
+        type: entry.type,
+        ...(typeof entry.label === 'string' && entry.label.length > 0
+          ? { label: entry.label }
+          : {}),
+        ...(typeof entry.reason === 'string' && entry.reason.length > 0
+          ? { reason: entry.reason }
+          : {}),
+      };
+    });
+  }
+
   const evidenceFileIds = Array.isArray(answer.evidence_file_ids)
     ? answer.evidence_file_ids.filter((id): id is string => typeof id === 'string' && id.length > 0)
     : undefined;
 
   return {
+    ...(typeof answer.mode === 'string' && answer.mode.length > 0 ? { mode: answer.mode } : {}),
+    ...(typeof answer.context_source === 'string' && answer.context_source.length > 0
+      ? { context_source: answer.context_source }
+      : {}),
+    ...(scope !== undefined ? { scope } : {}),
+    ...(typeof answer.rerank === 'boolean' ? { rerank: answer.rerank } : {}),
+    ...(typeof answer.effort === 'string' && answer.effort.length > 0
+      ? { effort: answer.effort }
+      : {}),
+    ...(typeof answer.effort_source === 'string' && answer.effort_source.length > 0
+      ? { effort_source: answer.effort_source }
+      : {}),
     calls: {
       answer: calls.answer as number,
       retry: calls.retry as number,
@@ -825,6 +886,7 @@ export function extractAssistantsAnswerExtension(
       repair: calls.repair as number,
       final: calls.final as number,
     },
+    ...(actions !== undefined ? { actions } : {}),
     ...(evidenceFileIds !== undefined ? { evidence_file_ids: evidenceFileIds } : {}),
   };
 }
