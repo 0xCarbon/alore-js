@@ -669,7 +669,7 @@ test('stalled StreamUploadSource reads abort immediately and release reader lock
       if (sized) {
         await settleWithin(handle.uploadIdPromise, 'sized uploadIdPromise');
       }
-      // Give microtasks a turn so reader.read() is definitely awaiting on the stalled stream.
+      // Yield a turn so reader.read() is definitely awaiting on the stalled stream.
       await new Promise<void>((resolve) => {
         setTimeout(resolve, 15);
       });
