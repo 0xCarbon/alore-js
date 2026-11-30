@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AloreAssistantsAnswerExtension",
+  "description": "Top-level x_alore.answer extension on Assistants Message/Run and Responses objects (never inside 512-char message.metadata).",
+  "type": "object",
+  "required": ["calls"],
+  "additionalProperties": false,
+  "properties": {
+    "mode": { "type": "string", "minLength": 1 },
+    "context_source": { "type": "string", "minLength": 1 },
+    "scope": {
+      "type": "object",
+      "required": ["pending", "searched"],
+      "additionalProperties": false,
+      "properties": {
+        "pending": { "type": "integer", "minimum": 0 },
+        "searched": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "rerank": {
+      "type": "string",
+      "enum": ["full", "partial", "skipped"]
+    },
+    "effort": { "type": "string", "minLength": 1 },
+    "effort_source": { "type": "string", "minLength": 1 },
+    "calls": {
+      "type": "object",
+      "required": ["answer", "retry", "regen", "repair", "final"],
+      "additionalProperties": false,
+      "properties": {
+        "answer": { "type": "integer", "minimum": 0 },
+        "retry": { "type": "integer", "minimum": 0 },
+        "regen": { "type": "integer", "minimum": 0 },
+        "repair": { "type": "integer", "minimum": 0 },
+        "final": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "actions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "label"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "label": { "type": "string", "minLength": 1 },
+          "reason": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "evidence_file_ids": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    }
+  }
+}

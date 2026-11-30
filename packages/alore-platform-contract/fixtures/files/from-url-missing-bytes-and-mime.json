@@ -1,0 +1,10 @@
+{
+  "schema": "file-from-url-request.schema.json",
+  "valid": false,
+  "description": "Omits required bytes and mime_type fields required by Rust CreateFileFromUrlRequest.",
+  "instance": {
+    "url": "https://storage.example.invalid/bucket/doc.pdf",
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "filename": "doc.pdf"
+  }
+}

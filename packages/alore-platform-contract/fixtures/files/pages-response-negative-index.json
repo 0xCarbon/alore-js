@@ -1,0 +1,19 @@
+{
+  "schema": "file-pages-response.schema.json",
+  "valid": false,
+  "description": "Zero-based page_index must be >= 0.",
+  "instance": {
+    "id": "file_1",
+    "object": "file.pages",
+    "status": "ready",
+    "page_count": 1,
+    "pages": [
+      {
+        "layout_id": "layout_1",
+        "page_index": -1,
+        "text": "bad",
+        "spans": []
+      }
+    ]
+  }
+}

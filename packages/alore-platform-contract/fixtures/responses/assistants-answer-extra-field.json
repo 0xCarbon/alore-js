@@ -1,0 +1,15 @@
+{
+  "schema": "assistants-answer-extension.schema.json",
+  "valid": false,
+  "description": "Closed assistants answer extension rejects unexpected top-level property.",
+  "instance": {
+    "calls": {
+      "answer": 1,
+      "retry": 0,
+      "regen": 0,
+      "repair": 0,
+      "final": 1
+    },
+    "raw_prompt": "forbidden"
+  }
+}

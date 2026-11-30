@@ -1,0 +1,13 @@
+{
+  "schema": "file-from-url-request.schema.json",
+  "valid": true,
+  "instance": {
+    "url": "https://storage.example.invalid/bucket/doc.pdf",
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "filename": "doc.pdf",
+    "mime_type": "application/pdf",
+    "bytes": 4096,
+    "purpose": "assistants",
+    "idempotency_key": "import:doc-1"
+  }
+}

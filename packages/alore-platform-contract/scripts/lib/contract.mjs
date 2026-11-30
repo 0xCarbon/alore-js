@@ -50,7 +50,16 @@ export function buildContract({ upstream, routes, pin, overlay, version }) {
   return { pinned, merged, missing };
 }
 
+/** Stamp the package version onto the AsyncAPI document without altering its formatting or structure. */
+export function stampAsyncApi(text, version) {
+  if (!/^(\s*version:\s*).*$/m.test(text)) {
+    throw new Error('asyncapi/asyncapi.yaml is missing info.version');
+  }
+  return text.replace(/^(\s*version:\s*).*$/m, `$1${version}`);
+}
+
 export const render = {
   pinned: (doc) => toYaml(doc, PINNED_HEADER),
   openapi: (doc) => toYaml(doc, OPENAPI_HEADER),
+  asyncapi: (text, version) => stampAsyncApi(text, version),
 };

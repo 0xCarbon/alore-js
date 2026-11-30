@@ -1,9 +1,59 @@
 # Route source for the contract: every route the Alore AI router serves under /ai/v1.
 # Fields: method, path, class, family, upstream_openai, and stub_returns (stubs only).
 # class: openai | x-alore-live | legacy-replaced | legacy-kept | stub
-# Expected totals: 91 = 37 openai + 9 x-alore-live + 3 legacy-replaced + 25 legacy-kept + 17 stub.
+# Synced against Alore 1ed21f66 router (backend/modules/ai/src/router.rs).
 # Path parameters follow the router, not the upstream spec; matching ignores parameter names.
 routes:
+  - {
+      method: POST,
+      path: '/ai/v1/orgs',
+      class: x-alore-live,
+      family: usage,
+      upstream_openai: false,
+    }
+  - { method: GET, path: '/ai/v1/orgs', class: x-alore-live, family: usage, upstream_openai: false }
+  - {
+      method: GET,
+      path: '/ai/v1/orgs/{org_ref}',
+      class: x-alore-live,
+      family: usage,
+      upstream_openai: false,
+    }
+  - {
+      method: DELETE,
+      path: '/ai/v1/orgs/{org_ref}',
+      class: x-alore-live,
+      family: usage,
+      upstream_openai: false,
+    }
+  - {
+      method: POST,
+      path: '/ai/v1/decisions',
+      class: x-alore-live,
+      family: decisions,
+      upstream_openai: true,
+    }
+  - {
+      method: GET,
+      path: '/ai/v1/decisions/tasks',
+      class: x-alore-live,
+      family: decisions,
+      upstream_openai: false,
+    }
+  - {
+      method: POST,
+      path: '/ai/v1/decisions/{decision_id}/feedback',
+      class: x-alore-live,
+      family: decisions,
+      upstream_openai: false,
+    }
+  - {
+      method: POST,
+      path: '/ai/v1/systemone',
+      class: x-alore-live,
+      family: decisions,
+      upstream_openai: false,
+    }
   - {
       method: POST,
       path: '/ai/v1/audio/speech',
@@ -41,6 +91,13 @@ routes:
       family: embeddings,
       upstream_openai: true,
       stub_returns: 200,
+    }
+  - {
+      method: POST,
+      path: '/ai/v1/rerank',
+      class: x-alore-live,
+      family: embeddings,
+      upstream_openai: false,
     }
   - {
       method: POST,
@@ -146,6 +203,20 @@ routes:
       class: openai,
       family: files,
       upstream_openai: true,
+    }
+  - {
+      method: GET,
+      path: '/ai/v1/files/{file_id}/text',
+      class: x-alore-live,
+      family: files,
+      upstream_openai: false,
+    }
+  - {
+      method: GET,
+      path: '/ai/v1/files/{file_id}/pages',
+      class: x-alore-live,
+      family: files,
+      upstream_openai: false,
     }
   - {
       method: POST,

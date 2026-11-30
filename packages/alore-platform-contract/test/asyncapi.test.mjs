@@ -3,7 +3,7 @@ import { Parser } from '@asyncapi/parser';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { readText, readYaml } from '../scripts/lib/io.mjs';
+import { readJson, readText, readYaml } from '../scripts/lib/io.mjs';
 import { FILES, loadSchemas } from './helpers.mjs';
 
 test('asyncapi.yaml is AsyncAPI 3.0 with no parser errors', async () => {
@@ -28,11 +28,24 @@ test('the envelope is the only message and it points at the envelope schema', ()
   );
   assert.ok(loadSchemas()['webhook-envelope.schema.json']);
   assert.deepEqual(Object.keys(doc.channels), ['clientWebhook']);
-  assert.equal(doc.info.version, '0.1.0-alpha.0');
+  assert.equal(doc.info.version, readJson(FILES.pkg).version);
 });
 
-test('the envelope lists the event types of the contract', () => {
+test('the envelope lists canonical and deprecated event types of the contract', () => {
   const { enum: types } = loadSchemas()['webhook-envelope.schema.json'].properties.type;
-  assert.equal(types.length, 15);
-  assert.ok(types.includes('org.erased'));
+  assert.equal(types.length, 18);
+  for (const canonical of [
+    'file.received',
+    'file.text_ready',
+    'file.ready',
+    'file.failed',
+    'file.deleted',
+    'vector_store.file.indexing',
+    'vector_store.file.completed',
+    'vector_store.file.failed',
+    'vector_store.file_ready',
+    'org.erased',
+  ]) {
+    assert.ok(types.includes(canonical), `missing event type ${canonical}`);
+  }
 });

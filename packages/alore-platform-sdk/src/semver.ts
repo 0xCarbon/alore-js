@@ -70,20 +70,50 @@ export function compareSemver(a: string, b: string): -1 | 0 | 1 {
 }
 
 /**
- * Assert that the server's `contract` version satisfies the caller's `minContract`.
- * Throws `AloreContractVersionError` when the server is older than `minContract`, or when
- * `minContract` is `>= 1.0.0` and the server has moved to a different major version.
+ * Assert that the server's `contract` version satisfies `[minContract, upperBound]`.
+ *
+ * - Rejects any `served < minContract`.
+ * - When `maxContract` is supplied, rejects any `served > maxContract`.
+ * - For `0.x` releases without an explicit `maxContract`, enforces the `0.minor` upper bound
+ *   (`served.major === 0 && served.minor === minContract.minor`) because SemVer 0.x minor bumps
+ *   may introduce breaking changes to closed schemas and enums.
+ * - For `>= 1.0.0` releases without an explicit `maxContract`, enforces the same major version.
  */
-export function assertCompatibleContract(served: string, minContract: string): void {
+export function assertCompatibleContract(
+  served: string,
+  minContract: string,
+  maxContract?: string,
+): void {
   const parsedServed = parseSemver(served);
   const parsedMin = parseSemver(minContract);
   const cmp = compareSemver(served, minContract);
-  const majorMismatch = parsedMin.major >= 1 && parsedServed.major !== parsedMin.major;
 
-  if (cmp < 0 || majorMismatch) {
-    const detail = majorMismatch
-      ? `Alore contract major mismatch: server offers ${served}, client requires major ${parsedMin.major} (minimum ${minContract}).`
-      : `Alore contract version ${served} is below required minimum ${minContract}.`;
+  if (maxContract !== undefined) {
+    parseSemver(maxContract);
+    if (compareSemver(maxContract, minContract) < 0) {
+      throw new TypeError(`maxContract (${maxContract}) must be >= minContract (${minContract})`);
+    }
+  }
+
+  const exceedsExplicitMax = maxContract !== undefined && compareSemver(served, maxContract) > 0;
+  const zeroMinorMismatch =
+    maxContract === undefined &&
+    parsedMin.major === 0 &&
+    (parsedServed.major !== 0 || parsedServed.minor !== parsedMin.minor);
+  const majorMismatch =
+    maxContract === undefined && parsedMin.major >= 1 && parsedServed.major !== parsedMin.major;
+
+  if (cmp < 0 || exceedsExplicitMax || zeroMinorMismatch || majorMismatch) {
+    let detail: string;
+    if (exceedsExplicitMax) {
+      detail = `Alore contract version ${served} exceeds maximum supported ${maxContract}.`;
+    } else if (zeroMinorMismatch) {
+      detail = `Alore 0.x contract minor mismatch: server offers ${served}, client supports 0.${parsedMin.minor}.x (minimum ${minContract}).`;
+    } else if (majorMismatch) {
+      detail = `Alore contract major mismatch: server offers ${served}, client requires major ${parsedMin.major} (minimum ${minContract}).`;
+    } else {
+      detail = `Alore contract version ${served} is below required minimum ${minContract}.`;
+    }
     throw new AloreContractVersionError(
       {
         type: 'contract_version',
@@ -98,7 +128,7 @@ export function assertCompatibleContract(served: string, minContract: string): v
         },
       },
       undefined,
-      { servedContract: served, minContract },
+      { servedContract: served, minContract, maxContract },
     );
   }
 }

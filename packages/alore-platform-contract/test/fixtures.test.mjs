@@ -14,6 +14,7 @@ const fixtures = loadFixtures().filter((f) => !f.file.startsWith('openai/'));
 
 function validator() {
   const ajv = new Ajv2020({ strict: true, allErrors: true });
+  ajv.addKeyword('x-alore-input');
   addFormats(ajv);
   for (const [name, schema] of Object.entries(schemas)) ajv.addSchema(schema, name);
   return ajv;

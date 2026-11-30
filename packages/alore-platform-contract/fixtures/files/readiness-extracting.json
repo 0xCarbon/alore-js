@@ -1,0 +1,13 @@
+{
+  "schema": "file-readiness.schema.json",
+  "valid": true,
+  "instance": {
+    "status": "extracting",
+    "capabilities": {
+      "text": false,
+      "pages": false,
+      "search": false,
+      "transcript": false
+    }
+  }
+}

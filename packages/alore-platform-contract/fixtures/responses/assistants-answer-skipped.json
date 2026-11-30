@@ -1,0 +1,8 @@
+{
+  "schema": "assistants-answer-extension.schema.json",
+  "valid": true,
+  "instance": {
+    "rerank": "skipped",
+    "calls": { "answer": 1, "retry": 0, "regen": 0, "repair": 0, "final": 1 }
+  }
+}

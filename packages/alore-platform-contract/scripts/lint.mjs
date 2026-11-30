@@ -79,6 +79,7 @@ export function lint(args = {}) {
   );
 
   if (!overrides) {
+    const version = readJson(FILES.pkg).version;
     if (!existsSync(FILES.pinned) || readText(FILES.pinned) !== render.pinned(pinned)) {
       out.push({
         rule: 'generated',
@@ -91,6 +92,16 @@ export function lint(args = {}) {
         rule: 'generated',
         where: 'openapi/openapi.yaml',
         message: 'is stale: run generate',
+      });
+    }
+    if (
+      !existsSync(FILES.asyncapi) ||
+      readText(FILES.asyncapi) !== render.asyncapi(readText(FILES.asyncapi), version)
+    ) {
+      out.push({
+        rule: 'generated',
+        where: 'asyncapi/asyncapi.yaml',
+        message: 'version is stale: run generate',
       });
     }
   }

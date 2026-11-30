@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AloreFileFromUrlRequest",
+  "description": "Request body for POST /ai/v1/files/from_url matching Alore CreateFileFromUrlRequest.",
+  "x-alore-input": true,
+  "type": "object",
+  "required": ["url", "sha256", "filename", "mime_type", "bytes"],
+  "properties": {
+    "url": {
+      "description": "Allowlisted HTTPS object URL.",
+      "type": "string",
+      "format": "uri",
+      "minLength": 1
+    },
+    "sha256": {
+      "description": "Lowercase 64-character hex SHA-256 digest of the object bytes.",
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{64}$"
+    },
+    "filename": {
+      "description": "Logical filename.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255
+    },
+    "mime_type": {
+      "description": "Canonical MIME type of the object.",
+      "type": "string",
+      "minLength": 1
+    },
+    "bytes": {
+      "description": "Exact byte length of the object.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "purpose": {
+      "description": "Optional file purpose (defaults to assistants on the server).",
+      "type": "string",
+      "minLength": 1
+    },
+    "idempotency_key": {
+      "description": "Optional caller idempotency key (1..=128 printable ASCII graphic bytes without whitespace).",
+      "type": "string",
+      "pattern": "^[!-~]{1,128}$"
+    }
+  }
+}

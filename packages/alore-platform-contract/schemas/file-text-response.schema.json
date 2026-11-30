@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AloreFileTextResponse",
+  "description": "Response body for GET /ai/v1/files/{file_id}/text.",
+  "type": "object",
+  "required": ["id", "object", "status", "text"],
+  "additionalProperties": false,
+  "properties": {
+    "id": { "type": "string", "minLength": 1 },
+    "object": { "type": "string", "enum": ["file.text"] },
+    "status": {
+      "type": "string",
+      "enum": ["text_ready", "indexing", "ready"]
+    },
+    "text": { "type": "string" },
+    "page_count": { "type": "integer", "minimum": 0 },
+    "sha256": {
+      "description": "Legacy v1 content SHA-256 hex digest; deprecated in negotiated profiles.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}

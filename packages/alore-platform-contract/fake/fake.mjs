@@ -102,6 +102,19 @@ export function createFake(options = {}) {
   const metaBody = overrides.meta
     ? clone(overrides.meta)
     : { ...clone(basicMeta), contract: model.version, features: [...features] };
+  const featuresEtag = `"${createHash('sha256')
+    .update([...metaBody.features].sort().join(','))
+    .digest('hex')
+    .slice(0, 16)}"`;
+  const enabledFeatureSet = new Set(metaBody.features);
+  const hasRequiredFeature = (spec) => {
+    const trimmed = spec.trim();
+    if (!trimmed) return true;
+    if (enabledFeatureSet.has(trimmed)) return true;
+    const at = trimmed.indexOf('@');
+    if (at > 0 && enabledFeatureSet.has(trimmed.slice(0, at))) return true;
+    return false;
+  };
   const problemTypes = model.doc.components.schemas.AloreProblem.properties.type.enum;
   const problems = Object.fromEntries(
     problemTypes.map((type) => [
@@ -476,6 +489,82 @@ export function createFake(options = {}) {
     const rec = files.get(params[0]);
     return rec ? ok(fileObject(rec)) : notFound('file', params[0]);
   });
+  behaviours.set('alore_get_files_file_id_text', ({ params }) => {
+    const rec = files.get(params[0]);
+    if (!rec) return notFound('file', params[0]);
+    if (rec.status === 'uploading' || rec.status === 'received' || rec.status === 'extracting') {
+      return problem('conflict', {
+        code: 'extraction_pending',
+        detail: `Text extraction is still pending for ${rec.id}.`,
+      });
+    }
+    if (rec.status === 'failed' || rec.status === 'deleted') {
+      return problem('invalid_request', {
+        status: 422,
+        code: 'extraction_failed',
+        detail: `Text is unavailable because file ${rec.id} is ${rec.status}.`,
+      });
+    }
+    const raw = rec.content ?? Buffer.from(`Fake content of ${rec.filename}\n`);
+    return ok({
+      id: rec.id,
+      object: 'file.text',
+      status: rec.status,
+      text: raw.toString('utf8'),
+      page_count: 1,
+      sha256: createHash('sha256').update(raw).digest('hex'),
+    });
+  });
+  behaviours.set('alore_get_files_file_id_pages', ({ params }) => {
+    const rec = files.get(params[0]);
+    if (!rec) return notFound('file', params[0]);
+    if (rec.status === 'uploading' || rec.status === 'received' || rec.status === 'extracting') {
+      return problem('conflict', {
+        code: 'extraction_pending',
+        detail: `Page extraction is still pending for ${rec.id}.`,
+      });
+    }
+    if (rec.status === 'failed' || rec.status === 'deleted') {
+      return problem('invalid_request', {
+        status: 422,
+        code: 'extraction_failed',
+        detail: `Pages are unavailable because file ${rec.id} is ${rec.status}.`,
+      });
+    }
+    const raw = rec.content ?? Buffer.from(`Fake content of ${rec.filename}\n`);
+    const layoutId = `layout-${rec.id}`;
+    return ok({
+      id: rec.id,
+      object: 'file.pages',
+      status: rec.status,
+      layout_id: layoutId,
+      page_count: 1,
+      has_more: false,
+      next_cursor: null,
+      pages: [
+        {
+          layout_id: layoutId,
+          page_index: 0,
+          text: raw.toString('utf8'),
+          spans: [],
+        },
+      ],
+    });
+  });
+  behaviours.set('alore_post_files_from_url', ({ body }) => {
+    const refused = needJson(body) ?? invalidRequest('alore_post_files_from_url', body);
+    if (refused) return refused;
+    const rec = addFile({
+      filename: body.filename,
+      bytes: body.bytes,
+      purpose: body.purpose ?? 'assistants',
+      status: createdFileStatus,
+      content: Buffer.alloc(Math.min(body.bytes, 1024)),
+    });
+    const type = FILE_STATUS_EVENTS[rec.status];
+    if (type) record(type, { subject: { kind: 'file', id: rec.id } });
+    return ok({ ...fromFixture('createFile'), ...fileObject(rec) });
+  });
   behaviours.set('downloadFile', ({ params }) => {
     const rec = files.get(params[0]);
     if (!rec) return notFound('file', params[0]);
@@ -552,14 +641,62 @@ export function createFake(options = {}) {
       };
     return { rec };
   };
-  behaviours.set('addUploadPart', ({ params, form }) => {
+  behaviours.set('alore_get_uploads_upload_id', ({ params }) => {
+    const rec = uploads.get(params[0]);
+    if (!rec) return notFound('upload', params[0]);
+    uploadObject(rec);
+    return ok({
+      id: rec.id,
+      object: 'upload',
+      bytes: rec.bytes,
+      created_at: rec.created_at,
+      expires_at: rec.expires_at,
+      filename: rec.filename,
+      purpose: rec.purpose,
+      mime_type: rec.mime_type,
+      status: rec.status,
+      file: rec.file ? fileObject(files.get(rec.file) ?? rec.fileSnapshot) : null,
+      ...(rec.file ? { file_id: rec.file } : {}),
+      x_alore: {
+        parts: rec.parts.map((partId) => {
+          const p = parts.get(partId);
+          return {
+            id: p.id,
+            part_number: p.part_number,
+            part_ordinal: p.part_number,
+            bytes: p.data.length,
+            created_at: p.created_at,
+            sha256: p.sha256,
+          };
+        }),
+      },
+    });
+  });
+  behaviours.set('addUploadPart', ({ params, form, headers }) => {
     const { rec, error } = pendingUpload(params[0]);
     if (error) return error;
     const refused =
       needForm(form) ?? invalidRequest('addUploadPart', multipartRequestObject(form, 'data'));
     if (refused) return refused;
     const data = form.files.find((f) => f.name === 'data').data;
-    const part = { id: nextId('part', 'part'), upload_id: rec.id, created_at: unixNow(), data };
+    const rawPartNum = headers?.['x-alore-part-number'];
+    const parsedPartNum =
+      rawPartNum !== undefined && /^\d+$/.test(String(rawPartNum))
+        ? Number(rawPartNum)
+        : rec.parts.length + 1;
+    if (!Number.isInteger(parsedPartNum) || parsedPartNum < 1) {
+      return problem('invalid_request', {
+        detail: 'X-Alore-Part-Number must be a positive integer.',
+      });
+    }
+    const part = {
+      id: nextId('part', 'part'),
+      upload_id: rec.id,
+      part_number: parsedPartNum,
+      created_at: unixNow(),
+      data,
+      sha256: createHash('sha256').update(data).digest('hex'),
+    };
     parts.set(part.id, part);
     rec.parts.push(part.id);
     return ok({
@@ -574,6 +711,15 @@ export function createFake(options = {}) {
     if (error) return error;
     const refused = needJson(body) ?? invalidRequest('completeUpload', body);
     if (refused) return refused;
+    const seen = new Set();
+    for (const id of body.part_ids) {
+      if (seen.has(id)) {
+        return problem('invalid_request', {
+          detail: `Duplicate part_id ${id} in completeUpload request.`,
+        });
+      }
+      seen.add(id);
+    }
     const unknown = body.part_ids.find((id) => !rec.parts.includes(id));
     if (unknown)
       return problem('invalid_request', {
@@ -773,31 +919,52 @@ export function createFake(options = {}) {
     } else if (!entry) {
       result = problem('not_found', { detail: `No route ${method} ${path}.`, instance });
     } else {
-      const behaviour = behaviours.get(entry.operationId);
-      if (!behaviour) {
-        const stub = entry.status === 'stub' ? entry.op['x-stub-response'] : undefined;
-        const type = stub === undefined ? 'not_implemented' : problemTypeFor(Number(stub));
-        if (!type)
-          throw new Error(`${entry.operationId}: x-stub-response ${stub} has no problem type`);
-        result = problem(type, {
-          detail: `${entry.operationId} (x-status ${entry.status}): this fake serves no fixture for the route.`,
+      const requireFeaturesHeader = headers['x-alore-require-features'];
+      const missingFeatures =
+        typeof requireFeaturesHeader === 'string' && requireFeaturesHeader.trim().length > 0
+          ? requireFeaturesHeader
+              .split(',')
+              .map((item) => item.trim())
+              .filter((item) => item.length > 0 && !hasRequiredFeature(item))
+          : [];
+      if (missingFeatures.length > 0) {
+        result = problem('not_implemented', {
+          code: 'feature_unsupported',
+          detail: `Required features not enabled: ${missingFeatures.join(', ')}.`,
           instance,
         });
       } else {
-        let params;
-        try {
-          params = (entry.regex.exec(path) ?? []).slice(1).map(decodeURIComponent);
-        } catch {
-          params = null;
+        const behaviour = behaviours.get(entry.operationId);
+        if (!behaviour) {
+          const stub = entry.status === 'stub' ? entry.op['x-stub-response'] : undefined;
+          const type = stub === undefined ? 'not_implemented' : problemTypeFor(Number(stub));
+          if (!type)
+            throw new Error(`${entry.operationId}: x-stub-response ${stub} has no problem type`);
+          result = problem(type, {
+            detail: `${entry.operationId} (x-status ${entry.status}): this fake serves no fixture for the route.`,
+            instance,
+          });
+        } else {
+          let params;
+          try {
+            params = (entry.regex.exec(path) ?? []).slice(1).map(decodeURIComponent);
+          } catch {
+            params = null;
+          }
+          result = params
+            ? await behaviour({ params, query: url.searchParams, body, form, headers })
+            : problem('invalid_request', {
+                detail: 'The path has a malformed percent-encoding.',
+                instance,
+              });
         }
-        result = params
-          ? await behaviour({ params, query: url.searchParams, body, form })
-          : problem('invalid_request', {
-              detail: 'The path has a malformed percent-encoding.',
-              instance,
-            });
       }
     }
+    result.headers = {
+      'alore-contract': metaBody.contract,
+      'alore-features-etag': featuresEtag,
+      ...result.headers,
+    };
     checkBody(entry, result);
     logRequest({ ...base, status: result.status });
     return result;
@@ -854,7 +1021,11 @@ export function createFake(options = {}) {
     } catch {
       return finish(problem('invalid_request', { detail: 'The request target is malformed.' }));
     }
-    const path = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, '') : url.pathname;
+    let pathEnd = url.pathname.length;
+    while (pathEnd > 1 && url.pathname.charCodeAt(pathEnd - 1) === 47) {
+      pathEnd -= 1;
+    }
+    const path = url.pathname.slice(0, pathEnd);
     let result;
     if (path === API_PREFIX || path.startsWith(`${API_PREFIX}/`)) {
       result = await handleApi({

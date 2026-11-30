@@ -1,4 +1,4 @@
-import { APIError } from 'openai';
+import { APIConnectionError, APIError } from 'openai';
 
 import { ALORE_PROBLEM_TYPES, type AloreProblem, type AloreProblemType } from './types.js';
 
@@ -81,6 +81,20 @@ export function isAloreProblem(value: unknown): value is AloreProblem {
     return false;
   }
   return true;
+}
+
+/**
+ * Error thrown when an Alore server returns an unrecognized or malformed wire envelope
+ * instead of silently returning empty defaults or upgrading unknown states.
+ */
+export class AloreProtocolError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = 'AloreProtocolError';
+    this.code = code;
+  }
 }
 
 /**
@@ -178,15 +192,18 @@ export class AloreContractVersionError extends AloreProblemError {
 
   readonly minContract: string | undefined;
 
+  readonly maxContract: string | undefined;
+
   constructor(
     problem: AloreProblem,
     headers?: HeaderBag,
-    versions?: { servedContract?: string; minContract?: string },
+    versions?: { servedContract?: string; minContract?: string; maxContract?: string },
   ) {
     super(problem, headers);
     this.name = 'AloreContractVersionError';
     this.servedContract = versions?.servedContract;
     this.minContract = versions?.minContract;
+    this.maxContract = versions?.maxContract;
   }
 }
 
@@ -225,13 +242,99 @@ export function problemToError(problem: AloreProblem, headers?: HeaderBag): Alor
   }
 }
 
+/**
+ * Transition adapter for legacy Rust `from_url.rs` plain JSON errors
+ * (`{"error":{"code":"...","message":"..."}}`) before RFC 9457 migration completes.
+ */
+export function adaptLegacyFromUrlError(
+  status: number,
+  body: unknown,
+  headers?: HeaderBag,
+  instance?: string,
+): AloreProblemError | null {
+  if (!isPlainRecord(body) || !isPlainRecord(body.error)) return null;
+  const { code, message } = body.error;
+  if (typeof code !== 'string' || typeof message !== 'string') return null;
+
+  let problemType: AloreProblemType;
+  let title: string;
+  if (status === 409 || code === 'idempotency_key_conflict') {
+    problemType = 'conflict';
+    title = 'Conflict';
+  } else if (status === 413 || code === 'file_too_large') {
+    problemType = 'payload_too_large';
+    title = 'Payload too large';
+  } else if (status === 415) {
+    problemType = 'unsupported_media_type';
+    title = 'Unsupported media type';
+  } else if (status === 404) {
+    problemType = 'not_found';
+    title = 'Not found';
+  } else if (status === 429) {
+    problemType = 'rate_limited';
+    title = 'Rate limited';
+  } else if (status === 501) {
+    problemType = 'not_implemented';
+    title = 'Not implemented';
+  } else if (status >= 500 || code === 'fetch_failed') {
+    problemType = 'unavailable';
+    title = 'Service unavailable';
+  } else {
+    problemType = 'invalid_request';
+    title = 'Invalid request';
+  }
+
+  const normalizedStatus =
+    Number.isInteger(status) && status >= 400 && status <= 599 ? status : 400;
+  return problemToError(
+    {
+      type: problemType,
+      title,
+      status: normalizedStatus,
+      detail: message,
+      ...(instance ? { instance } : {}),
+      error: {
+        type: problemType,
+        message,
+        code,
+        param: null,
+      },
+    },
+    headers,
+  );
+}
+
+/**
+ * Unwrap an `AloreProblemError` or `AloreProtocolError` transported across `openai` SDK's
+ * `fetch` wrapper (which wraps thrown fetch errors in `APIConnectionError({ cause })`).
+ */
+export function unwrapAloreError(error: unknown): unknown {
+  if (error instanceof AloreProblemError || error instanceof AloreProtocolError) {
+    return error;
+  }
+  if (error instanceof APIConnectionError) {
+    const { cause } = error as { cause?: unknown };
+    if (cause instanceof AloreProblemError || cause instanceof AloreProtocolError) {
+      return cause;
+    }
+  }
+  if (error instanceof APIError && isAloreProblem((error as { error?: unknown }).error)) {
+    return problemToError(
+      (error as { error: AloreProblem }).error,
+      (error as { headers?: HeaderBag }).headers,
+    );
+  }
+  return error;
+}
+
 export type WebhookVerificationFailureReason =
   | 'missing_header'
   | 'invalid_secret'
   | 'invalid_timestamp'
   | 'timestamp_outside_tolerance'
   | 'invalid_signature'
-  | 'invalid_payload';
+  | 'invalid_payload'
+  | 'client_mismatch';
 
 export class AloreWebhookVerificationError extends Error {
   readonly reason: WebhookVerificationFailureReason;

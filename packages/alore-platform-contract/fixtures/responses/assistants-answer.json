@@ -1,0 +1,15 @@
+{
+  "schema": "assistants-answer-extension.schema.json",
+  "valid": true,
+  "instance": {
+    "mode": "grounded",
+    "context_source": "whole_scope",
+    "scope": { "pending": 0, "searched": 3 },
+    "rerank": "full",
+    "effort": "high",
+    "effort_source": "default",
+    "calls": { "answer": 1, "retry": 0, "regen": 0, "repair": 1, "final": 1 },
+    "actions": [{ "id": "deepen", "label": "Deepen search", "reason": "insufficient" }],
+    "evidence_file_ids": ["file_1"]
+  }
+}

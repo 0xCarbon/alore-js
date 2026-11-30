@@ -1,15 +1,42 @@
-import OpenAI, { type APIError } from 'openai';
+import OpenAI from 'openai';
 
-import { type HeaderBag, isAloreProblem, problemToError } from './errors.js';
-import { assertIdempotencyKey, hasHeader, mergeHeaders } from './idempotency.js';
+import { base64DecodeStrict, sha256Hex, utf8DecodeFatal } from './crypto.js';
+import { AloreProtocolError } from './errors.js';
+import {
+  buildFilePagesPath,
+  fetchFileReadiness,
+  inspectUploadSession,
+  parseFilePagesResponse,
+  parseFileTextResponse,
+  prepareFileFromUrlRequest,
+  projectFileStatus,
+  startResumableUpload,
+  waitForFileReadiness,
+} from './files.js';
+import { assertIdempotencyKey, mergeHeaders } from './idempotency.js';
+import {
+  assertAloreMeta,
+  DEFAULT_META_CACHE_TTL_MS,
+  getMetaCacheEpoch,
+  resetMetaCache,
+} from './meta.js';
 import { assertCompatibleContract, isValidSemver } from './semver.js';
 import {
-  ALORE_FILE_STATUSES,
+  createAloreTransport,
+  stripReservedTenancyHeaders,
+  wrapOpenAIWithAlore,
+} from './transport.js';
+import {
+  replayResponseEvents,
+  searchVectorStorePage,
+  searchVectorStorePages,
+  startResponsesTurn,
+} from './turns.js';
+import {
   type AloreClient,
   type AloreClientConfig,
   type AloreFileExtension,
   type AloreFileObject,
-  type AloreFileStatusValue,
   type AloreMeta,
   type AloreMetaOptions,
   type AloreRequestOptions,
@@ -19,8 +46,15 @@ import {
   type Decision,
   type DecisionRequest,
   type DecisionTasksResponse,
+  type EphemeralResponse,
+  type FileFromUrlOptions,
   type FileFromUrlRequest,
+  type FilePagesQuery,
+  type FilePagesResponse,
+  type FileReadiness,
   type FileRegisterRequest,
+  type FileTextResponse,
+  type FileWaitForOptions,
   type ForkedConversation,
   type Job,
   type JobRequest,
@@ -28,68 +62,37 @@ import {
   type OcrRequest,
   type OcrResponse,
   type ReadOnlyResponseRequest,
+  type ReadOnlyStreamRequest,
+  type ResumableUploadHandle,
+  type ResumableUploadOptions,
   type SearchRequest,
   type SearchResponse,
+  type StoredResponse,
+  type StoredResponseId,
+  type StreamTurnRequest,
   type TenancyContext,
+  type TurnHandle,
+  type TurnState,
+  type UploadSession,
+  type UploadSource,
+  type VectorStoreSearchPage,
+  type VectorStoreSearchPaginationOptions,
+  type VectorStoreSearchParams,
 } from './types.js';
 
-const IDEMPOTENT_METHODS = new Set(['get', 'head', 'options', 'put', 'delete']);
-const FILE_STATUS_SET = new Set<string>(ALORE_FILE_STATUSES);
-const RESERVED_TENANCY_HEADERS = new Set([
-  'x-alore-org',
-  'x-org-id',
-  'x-user-id',
-  'x-alore-subject',
-  'x-alore-data-class',
-  'x-alore-grant',
-]);
+export { assertAloreMeta, getMetaCacheEpoch, resetMetaCache };
 
-function stripReservedTenancyHeaders(
-  headers: Headers | Record<string, string | null | undefined> | undefined,
-): Record<string, string | null | undefined> | undefined {
-  if (!headers) return undefined;
-  const out: Record<string, string | null | undefined> = {};
-  if (typeof (headers as Headers).forEach === 'function') {
-    (headers as Headers).forEach((value, key) => {
-      if (!RESERVED_TENANCY_HEADERS.has(key.toLowerCase())) {
-        out[key] = value;
-      }
-    });
-    return out;
-  }
-  if (Array.isArray(headers)) {
-    for (const entry of headers) {
-      if (Array.isArray(entry) && typeof entry[0] === 'string') {
-        const [key, value] = entry as [string, string | null | undefined];
-        if (!RESERVED_TENANCY_HEADERS.has(key.toLowerCase())) {
-          out[key] = value;
-        }
-      }
-    }
-    return out;
-  }
-  for (const [key, value] of Object.entries(headers)) {
-    if (!RESERVED_TENANCY_HEADERS.has(key.toLowerCase())) {
-      out[key] = value;
-    }
-  }
-  return out;
-}
-
-/** Per-process cache for `meta()` compatibility checks, keyed by normalized baseURL + minContract. */
-const metaCache = new Map<string, AloreMeta>();
-
-/** Clear the per-process `meta()` compatibility cache (useful in tests). */
-export function resetMetaCache(): void {
-  metaCache.clear();
-}
-
-/** Check whether a negotiated feature name is enabled in an `AloreMeta` response. */
+/** Check whether a negotiated feature name (with optional `@rev`) is enabled in an `AloreMeta` response. */
 export function hasFeature(meta: AloreMeta, feature: string): boolean {
-  return meta.features.includes(feature);
+  if (meta.features.includes(feature)) return true;
+  const at = feature.indexOf('@');
+  if (at > 0) {
+    return meta.features.includes(feature.slice(0, at));
+  }
+  return false;
 }
 
-function normalizeBaseURL(raw: string): string {
+export function normalizeBaseURL(raw: string): string {
   if (typeof raw !== 'string' || raw.trim().length === 0) {
     throw new TypeError('AloreClientConfig.baseURL must be a non-empty URL string');
   }
@@ -109,11 +112,33 @@ function normalizeBaseURL(raw: string): string {
   return raw.slice(0, end);
 }
 
+/** Parse optional JWT `exp` claim (Unix seconds) to bound cache lifetime without storing raw credentials. */
+export function parseGrantExpiryMs(grant?: string): number | undefined {
+  if (!grant) return undefined;
+  const parts = grant.split('.');
+  if (parts.length !== 3 || !parts[1]) return undefined;
+  const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+  const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, '=');
+  const bytes = base64DecodeStrict(padded);
+  if (!bytes) return undefined;
+  try {
+    const payload = JSON.parse(utf8DecodeFatal(bytes)) as { exp?: unknown };
+    if (typeof payload.exp === 'number' && Number.isFinite(payload.exp)) {
+      return payload.exp * 1000;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 function validateConfig(cfg: AloreClientConfig): {
   baseURL: string;
   apiKey: string;
   minContract: string;
+  maxContract?: string;
   authMode: 'bearer' | 'api-key';
+  metaCacheTtlMs: number;
 } {
   if (!cfg || typeof cfg !== 'object') {
     throw new TypeError('AloreClientConfig is required');
@@ -125,132 +150,92 @@ function validateConfig(cfg: AloreClientConfig): {
   if (typeof cfg.minContract !== 'string' || !isValidSemver(cfg.minContract)) {
     throw new TypeError(`Invalid AloreClientConfig.minContract semver: ${String(cfg.minContract)}`);
   }
+  if (cfg.maxContract !== undefined && !isValidSemver(cfg.maxContract)) {
+    throw new TypeError(`Invalid AloreClientConfig.maxContract semver: ${String(cfg.maxContract)}`);
+  }
   const authMode = cfg.authMode ?? 'bearer';
   if (authMode !== 'bearer' && authMode !== 'api-key') {
     throw new TypeError(`Invalid AloreClientConfig.authMode: ${String(authMode)}`);
   }
-  return { baseURL, apiKey: cfg.apiKey, minContract: cfg.minContract, authMode };
-}
-
-function mapLegacyOpenAIFileStatus(status: string | undefined): AloreFileStatusValue {
-  if (status === 'processed') return 'ready';
-  if (status === 'error') return 'failed';
-  return 'received';
-}
-
-function assertAloreMeta(value: unknown): asserts value is AloreMeta {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new TypeError('Invalid GET /meta response: expected JSON object');
-  }
-  const record = value as Record<string, unknown>;
-  if (typeof record.contract !== 'string' || !isValidSemver(record.contract)) {
-    throw new TypeError(`Invalid GET /meta contract semver: ${String(record.contract)}`);
-  }
+  const metaCacheTtlMs = cfg.metaCacheTtlMs ?? DEFAULT_META_CACHE_TTL_MS;
   if (
-    !Array.isArray(record.features) ||
-    record.features.some((f) => typeof f !== 'string' || f.length === 0)
+    typeof metaCacheTtlMs !== 'number' ||
+    !Number.isFinite(metaCacheTtlMs) ||
+    metaCacheTtlMs < 0
   ) {
-    throw new TypeError('Invalid GET /meta features: expected array of non-empty strings');
+    throw new RangeError('AloreClientConfig.metaCacheTtlMs must be a non-negative finite number');
   }
+  return {
+    baseURL,
+    apiKey: cfg.apiKey,
+    minContract: cfg.minContract,
+    maxContract: cfg.maxContract,
+    authMode,
+    metaCacheTtlMs,
+  };
 }
 
-type OpenAIRequestOptions = Record<string, unknown> & {
-  method?: string;
-  headers?: Headers | Record<string, string | null | undefined>;
-  idempotencyKey?: string;
-  maxRetries?: number;
-};
-
-/**
- * Thin internal subclass of the official `OpenAI` client that adds ONLY:
- * 1. Optional `X-API-KEY` transition mode (`authMode: 'api-key'`, addressing alore-11 before INC-120).
- * 2. Strict retry gating: non-idempotent methods (`POST`/`PATCH`) retry ONLY when an `Idempotency-Key` is set.
- * 3. RFC 9457 `application/problem+json` mapping into typed `AloreProblemError` subclasses (which extend `APIError`).
- */
-class AloreOpenAI extends OpenAI {
-  private readonly aloreAuthMode: 'bearer' | 'api-key';
-
-  private readonly aloreApiKey: string;
-
-  constructor(
-    options: ConstructorParameters<typeof OpenAI>[0] & {
-      aloreAuthMode: 'bearer' | 'api-key';
-      aloreApiKey: string;
-    },
-  ) {
-    const { aloreAuthMode, aloreApiKey, ...openaiOpts } = options;
-    super(openaiOpts);
-    this.aloreAuthMode = aloreAuthMode;
-    this.aloreApiKey = aloreApiKey;
-  }
-
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  protected override authHeaders(opts: any): any {
-    if (this.aloreAuthMode === 'api-key') {
-      return { 'X-API-KEY': this.aloreApiKey };
-    }
-    return super.authHeaders(opts);
-  }
-
-  protected override makeStatusError(
-    status: number | undefined,
-    error: unknown,
-    message: string | undefined,
-    headers: HeaderBag,
-  ): APIError {
-    if (isAloreProblem(error)) {
-      return problemToError(error, headers);
-    }
-    return super.makeStatusError(status, error as object | undefined, message, headers as never);
-  }
-
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  override request<RequestBody, ResponseBody>(options: any, remainingRetries?: number | null): any {
-    const gated = Promise.resolve(options).then((opts: OpenAIRequestOptions) => {
-      const method = String(opts?.method ?? 'get').toLowerCase();
-      const explicitKey =
-        typeof opts?.idempotencyKey === 'string' && opts.idempotencyKey.trim().length > 0
-          ? opts.idempotencyKey
-          : undefined;
-      const hasKey = Boolean(explicitKey || hasHeader(opts?.headers, 'idempotency-key'));
-
-      const next: OpenAIRequestOptions = { ...opts };
-      if (next.headers) {
-        next.headers = stripReservedTenancyHeaders(next.headers);
-      }
-      if (explicitKey && !hasHeader(next.headers, 'idempotency-key')) {
-        next.headers = mergeHeaders(next.headers, { 'Idempotency-Key': explicitKey });
-      }
-      if (!IDEMPOTENT_METHODS.has(method) && !hasKey) {
-        next.maxRetries = 0;
-      }
-      return next;
-    });
-    return super.request<RequestBody, ResponseBody>(gated as never, remainingRetries);
-  }
-}
-
-function toRequestOpts(opts?: AloreWriteOptions): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  if (!opts) return out;
-  if (opts.headers) out.headers = opts.headers;
-  if (opts.signal) out.signal = opts.signal;
-  if (opts.timeout !== undefined) out.timeout = opts.timeout;
-  if (opts.maxRetries !== undefined) out.maxRetries = opts.maxRetries;
-  if (opts.idempotencyKey !== undefined) {
-    out.idempotencyKey = assertIdempotencyKey(opts.idempotencyKey);
-  }
-  return out;
+function mergeRequiredFeatures(
+  defaults: readonly string[],
+  extra?: readonly string[],
+): readonly string[] {
+  if (!extra || extra.length === 0) return defaults;
+  return [...new Set([...defaults, ...extra])];
 }
 
 /**
- * Construct a thin Alore platform client backed by the official `openai` SDK.
+ * Construct a thin Alore platform client backed by pure composition over the official `openai` SDK.
  * `TenancyContext` is required at compile time and validated at runtime.
  */
 export function aloreClient(cfg: AloreClientConfig, tenancy: TenancyContext): AloreClient {
   const validated = validateConfig(cfg);
-  const tenancyHeaders = buildTenancyHeaders(tenancy);
+  const tenancyHeaders = buildTenancyHeaders(tenancy, {
+    subjectHeaderMode: cfg.subjectHeaderMode,
+  });
   const frozenTenancy: Readonly<TenancyContext> = Object.freeze({ ...tenancy });
+
+  // Scoped per-client cache context key (never stores raw credentials).
+  const credentialDigest = sha256Hex(validated.apiKey).slice(0, 16);
+  const grantDigest = tenancy.grant ? sha256Hex(tenancy.grant).slice(0, 16) : '';
+  const clientScopeKey = `${validated.baseURL}\0${credentialDigest}\0${tenancy.orgRef ?? ''}\0${grantDigest}`;
+  const grantExpiryMs = parseGrantExpiryMs(tenancy.grant);
+
+  let cachedMeta: {
+    scopeKey: string;
+    epoch: number;
+    meta: AloreMeta;
+    expiresAt: number;
+    etag?: string;
+  } | null = null;
+  let observedFeaturesEtag: string | undefined;
+  let inflightMeta: { epoch: number; promise: Promise<AloreMeta> } | null = null;
+
+  const clearClientMetaCache = (): void => {
+    cachedMeta = null;
+    inflightMeta = null;
+  };
+
+  const transport = createAloreTransport({
+    baseURL: validated.baseURL,
+    apiKey: validated.apiKey,
+    authMode: validated.authMode,
+    minContract: validated.minContract,
+    maxContract: validated.maxContract,
+    tenancyHeaders,
+    defaultHeaders: cfg.defaultHeaders,
+    maxRetries: cfg.maxRetries,
+    timeout: cfg.timeout,
+    fetch: cfg.fetch,
+    onFeaturesEtag(etag) {
+      if (observedFeaturesEtag !== undefined && observedFeaturesEtag !== etag) {
+        clearClientMetaCache();
+      }
+      observedFeaturesEtag = etag;
+    },
+    onFeatureUnsupported() {
+      clearClientMetaCache();
+    },
+  });
 
   const defaultHeaders: Record<string, string | null | undefined> = {
     ...stripReservedTenancyHeaders(cfg.defaultHeaders),
@@ -260,21 +245,55 @@ export function aloreClient(cfg: AloreClientConfig, tenancy: TenancyContext): Al
     ...tenancyHeaders,
   };
 
-  const openai = new AloreOpenAI({
+  // Pure composition: stock OpenAI client with maxRetries: 0 + Alore custom fetch + thin error-unwrapping Proxy.
+  const rawOpenAI = new OpenAI({
     baseURL: validated.baseURL,
     apiKey: validated.apiKey,
     organization: null,
     project: null,
     timeout: cfg.timeout,
-    maxRetries: cfg.maxRetries,
+    maxRetries: 0,
     defaultHeaders,
-    fetch: cfg.fetch as never,
+    fetch: transport.openaiFetch as never,
     dangerouslyAllowBrowser: cfg.dangerouslyAllowBrowser,
-    aloreAuthMode: validated.authMode,
-    aloreApiKey: validated.apiKey,
   });
+  const openai = wrapOpenAIWithAlore(rawOpenAI);
 
-  const metaCacheKey = `${validated.baseURL}\0${validated.minContract}`;
+  async function readOnlyImpl(
+    req: ReadOnlyResponseRequest,
+    opts?: AloreWriteOptions,
+  ): Promise<EphemeralResponse | StoredResponse> {
+    if ((req as { stream?: unknown }).stream === true) {
+      throw new TypeError(
+        'responses.readOnly forbids stream: true; use responses.readOnlyStream() for streaming previews.',
+      );
+    }
+    const { baseItemId, x_alore: existingExt, store, stream: _stream, ...rest } = req;
+    const effectiveStore = store === true;
+    const body = {
+      ...rest,
+      store: effectiveStore,
+      x_alore: {
+        ...existingExt,
+        history: 'read_only' as const,
+        ...(baseItemId !== undefined ? { base_item_id: baseItemId } : {}),
+      },
+    };
+    const res = await transport.requestJson<Record<string, unknown>>('/responses', {
+      method: 'POST',
+      body,
+      headers: opts?.headers,
+      signal: opts?.signal,
+      timeout: opts?.timeout,
+      idempotencyKey: opts?.idempotencyKey,
+      maxRetries: 0,
+      requireFeatures: mergeRequiredFeatures(['responses.read_only@1'], opts?.requireFeatures),
+    });
+    if (effectiveStore) {
+      return { ...res, store: true } as StoredResponse;
+    }
+    return { ...res, store: false } as EphemeralResponse;
+  }
 
   return {
     openai,
@@ -282,42 +301,73 @@ export function aloreClient(cfg: AloreClientConfig, tenancy: TenancyContext): Al
 
     files: {
       async retrieve(id: string, opts?: AloreRequestOptions): Promise<AloreFileObject> {
-        return openai.get<unknown, AloreFileObject>(
-          `/files/${encodeURIComponent(id)}`,
-          toRequestOpts(opts),
-        );
+        return transport.requestJson<AloreFileObject>(`/files/${encodeURIComponent(id)}`, {
+          method: 'GET',
+          ...opts,
+        });
       },
 
       async status(id: string, opts?: AloreRequestOptions): Promise<AloreFileExtension> {
-        const file = await openai.get<unknown, AloreFileObject>(
+        const file = await transport.requestJson<AloreFileObject>(
           `/files/${encodeURIComponent(id)}`,
-          toRequestOpts(opts),
+          {
+            method: 'GET',
+            ...opts,
+          },
         );
-        if (file.x_alore && FILE_STATUS_SET.has(file.x_alore.status)) {
-          return { status: file.x_alore.status };
-        }
-        return { status: mapLegacyOpenAIFileStatus(file.status) };
+        return projectFileStatus(file);
+      },
+
+      async readiness(
+        id: string,
+        opts?: AloreRequestOptions & { vectorStoreId?: string },
+      ): Promise<FileReadiness> {
+        return fetchFileReadiness(transport, id, opts);
       },
 
       async text(id: string, opts?: AloreRequestOptions): Promise<string> {
-        const response = await openai
-          .get<unknown, unknown>(`/files/${encodeURIComponent(id)}/text`, {
-            ...toRequestOpts(opts),
-            headers: mergeHeaders(opts?.headers, { Accept: 'text/plain, application/json' }),
-          })
-          .asResponse();
-        const contentType = response.headers.get('content-type') ?? '';
-        if (/json/i.test(contentType)) {
-          const parsed = (await response.json()) as { text?: unknown };
-          if (typeof parsed.text === 'string') return parsed.text;
-        }
-        return response.text();
+        const response = await transport.requestRaw(`/files/${encodeURIComponent(id)}/text`, {
+          method: 'GET',
+          ...opts,
+          headers: mergeHeaders(opts?.headers, { Accept: 'application/json, text/plain' }),
+        });
+        const parsed = await parseFileTextResponse(response, id);
+        return parsed.text;
       },
 
-      async fromUrl(req: FileFromUrlRequest, opts?: AloreWriteOptions): Promise<AloreFileObject> {
-        return openai.post<FileFromUrlRequest, AloreFileObject>('/files/from_url', {
-          ...toRequestOpts(opts),
-          body: req,
+      async textResponse(id: string, opts?: AloreRequestOptions): Promise<FileTextResponse> {
+        const response = await transport.requestRaw(`/files/${encodeURIComponent(id)}/text`, {
+          method: 'GET',
+          ...opts,
+          headers: mergeHeaders(opts?.headers, { Accept: 'application/json, text/plain' }),
+        });
+        return parseFileTextResponse(response, id);
+      },
+
+      async pages(
+        id: string,
+        query?: FilePagesQuery,
+        opts?: AloreRequestOptions,
+      ): Promise<FilePagesResponse> {
+        const raw = await transport.requestJson<unknown>(buildFilePagesPath(id, query), {
+          method: 'GET',
+          ...opts,
+        });
+        return parseFilePagesResponse(raw, id);
+      },
+
+      async fromUrl(req: FileFromUrlRequest, opts?: FileFromUrlOptions): Promise<AloreFileObject> {
+        const { body, idempotencyKey } = prepareFileFromUrlRequest(req, opts);
+        return transport.requestJson<AloreFileObject>('/files/from_url', {
+          method: 'POST',
+          body,
+          headers: opts?.headers,
+          signal: opts?.signal,
+          timeout: opts?.timeout,
+          idempotencyKey,
+          allowLegacyFromUrlRetry: opts?.allowLegacyRetry === true,
+          maxRetries: opts?.allowLegacyRetry === true ? opts?.maxRetries : 0,
+          requireFeatures: opts?.requireFeatures,
         });
       },
 
@@ -328,45 +378,121 @@ export function aloreClient(cfg: AloreClientConfig, tenancy: TenancyContext): Al
           filename: req.filename,
           ...(req.purpose !== undefined ? { purpose: req.purpose } : {}),
         };
-        return openai.post<typeof body, AloreFileObject>('/files/register', {
-          ...toRequestOpts(opts),
+        return transport.requestJson<AloreFileObject>('/files/register', {
+          method: 'POST',
           body,
+          ...opts,
+          requireFeatures: mergeRequiredFeatures(['files.register@1'], opts?.requireFeatures),
         });
       },
 
       async reprocess(id: string, opts?: AloreWriteOptions): Promise<AloreFileObject> {
-        return openai.post<undefined, AloreFileObject>(
+        return transport.requestJson<AloreFileObject>(
           `/files/${encodeURIComponent(id)}/reprocess`,
-          toRequestOpts(opts),
+          {
+            method: 'POST',
+            ...opts,
+            requireFeatures: mergeRequiredFeatures(['files.reprocess@1'], opts?.requireFeatures),
+          },
         );
+      },
+
+      async waitFor(id: string, opts: FileWaitForOptions): Promise<FileReadiness> {
+        return waitForFileReadiness(transport, id, opts);
+      },
+
+      upload(source: UploadSource, opts: ResumableUploadOptions): ResumableUploadHandle {
+        return startResumableUpload(transport, source, opts);
+      },
+    },
+
+    uploads: {
+      async inspect(uploadId: string, opts?: AloreRequestOptions): Promise<UploadSession> {
+        return inspectUploadSession(transport, uploadId, opts);
+      },
+
+      upload(source: UploadSource, opts: ResumableUploadOptions): ResumableUploadHandle {
+        return startResumableUpload(transport, source, opts);
+      },
+    },
+
+    vectorStores: {
+      async searchPage(
+        vectorStoreId: string,
+        params: VectorStoreSearchParams,
+        opts?: AloreRequestOptions,
+      ): Promise<VectorStoreSearchPage> {
+        return searchVectorStorePage(transport, vectorStoreId, params, opts);
+      },
+
+      search(
+        vectorStoreId: string,
+        params: VectorStoreSearchParams,
+        opts?: VectorStoreSearchPaginationOptions,
+      ): AsyncIterable<VectorStoreSearchPage> {
+        return searchVectorStorePages(transport, vectorStoreId, params, opts);
       },
     },
 
     async search(req: SearchRequest, opts?: AloreRequestOptions): Promise<SearchResponse> {
-      return openai.post<SearchRequest, SearchResponse>('/search', {
-        ...toRequestOpts(opts),
+      return transport.requestJson<SearchResponse>('/search', {
+        method: 'POST',
         body: req,
+        ...opts,
+        requireFeatures: mergeRequiredFeatures(['search.aggregate@1'], opts?.requireFeatures),
       });
     },
 
     async ocr(req: OcrRequest, opts?: AloreWriteOptions): Promise<OcrResponse> {
-      return openai.post<OcrRequest, OcrResponse>('/ocr', {
-        ...toRequestOpts(opts),
+      return transport.requestJson<OcrResponse>('/ocr', {
+        method: 'POST',
         body: req,
+        ...opts,
+        requireFeatures: mergeRequiredFeatures(['ocr@1'], opts?.requireFeatures),
       });
     },
 
     conversations: {
       sources: {
         async list(convId: string, opts?: AloreRequestOptions): Promise<string[]> {
-          const res = await openai.get<
-            unknown,
-            { vector_store_ids?: string[]; data?: Array<{ id: string }> } | string[]
-          >(`/conversations/${encodeURIComponent(convId)}/vector_stores`, toRequestOpts(opts));
-          if (Array.isArray(res)) return res;
-          if (Array.isArray(res.vector_store_ids)) return res.vector_store_ids;
-          if (Array.isArray(res.data)) return res.data.map((entry) => entry.id);
-          return [];
+          const res = await transport.requestJson<unknown>(
+            `/conversations/${encodeURIComponent(convId)}/vector_stores`,
+            {
+              method: 'GET',
+              ...opts,
+              requireFeatures: mergeRequiredFeatures(
+                ['conversations.sources@1'],
+                opts?.requireFeatures,
+              ),
+            },
+          );
+          if (Array.isArray(res) && res.every((v) => typeof v === 'string')) {
+            return res;
+          }
+          if (res && typeof res === 'object' && !Array.isArray(res)) {
+            const record = res as Record<string, unknown>;
+            if (
+              Array.isArray(record.vector_store_ids) &&
+              record.vector_store_ids.every((v) => typeof v === 'string')
+            ) {
+              return record.vector_store_ids;
+            }
+            if (
+              Array.isArray(record.data) &&
+              record.data.every(
+                (entry) =>
+                  typeof entry === 'object' &&
+                  entry !== null &&
+                  typeof (entry as Record<string, unknown>).id === 'string',
+              )
+            ) {
+              return record.data.map((entry) => (entry as { id: string }).id);
+            }
+          }
+          throw new AloreProtocolError(
+            'invalid_conversation_sources_envelope',
+            `GET /conversations/${convId}/vector_stores returned an unrecognized envelope shape.`,
+          );
         },
 
         async attach(
@@ -374,11 +500,16 @@ export function aloreClient(cfg: AloreClientConfig, tenancy: TenancyContext): Al
           vectorStoreId: string,
           opts?: AloreWriteOptions,
         ): Promise<void> {
-          await openai.post<{ vector_store_id: string }, unknown>(
+          await transport.requestVoid(
             `/conversations/${encodeURIComponent(convId)}/vector_stores`,
             {
-              ...toRequestOpts(opts),
+              method: 'POST',
               body: { vector_store_id: vectorStoreId },
+              ...opts,
+              requireFeatures: mergeRequiredFeatures(
+                ['conversations.sources@1'],
+                opts?.requireFeatures,
+              ),
             },
           );
         },
@@ -388,9 +519,16 @@ export function aloreClient(cfg: AloreClientConfig, tenancy: TenancyContext): Al
           vectorStoreId: string,
           opts?: AloreRequestOptions,
         ): Promise<void> {
-          await openai.delete<unknown, unknown>(
+          await transport.requestVoid(
             `/conversations/${encodeURIComponent(convId)}/vector_stores/${encodeURIComponent(vectorStoreId)}`,
-            toRequestOpts(opts),
+            {
+              method: 'DELETE',
+              ...opts,
+              requireFeatures: mergeRequiredFeatures(
+                ['conversations.sources@1'],
+                opts?.requireFeatures,
+              ),
+            },
           );
         },
       },
@@ -406,21 +544,48 @@ export function aloreClient(cfg: AloreClientConfig, tenancy: TenancyContext): Al
           ...(opts.metadata !== undefined ? { metadata: opts.metadata } : {}),
           ...(opts.inheritSources !== undefined ? { inherit_sources: opts.inheritSources } : {}),
         };
-        return openai.post<typeof body, ForkedConversation>(
+        return transport.requestJson<ForkedConversation>(
           `/conversations/${encodeURIComponent(convId)}/fork`,
           {
-            ...toRequestOpts(reqOpts),
+            method: 'POST',
             body,
+            ...reqOpts,
+            requireFeatures: mergeRequiredFeatures(
+              ['conversations.fork@1'],
+              reqOpts?.requireFeatures,
+            ),
           },
         );
       },
 
       async persist(
         convId: string,
-        responseId: string,
+        response: StoredResponse | StoredResponseId,
         persistOpts?: { allowAdvanced?: boolean },
         reqOpts?: AloreWriteOptions,
       ): Promise<void> {
+        let responseId: string;
+        if (typeof response === 'string') {
+          if (response.trim().length === 0) {
+            throw new TypeError('conversations.persist requires a non-empty stored response ID');
+          }
+          responseId = response;
+        } else if (response && typeof response === 'object') {
+          if ((response as { store?: unknown }).store === false) {
+            throw new TypeError(
+              'conversations.persist cannot persist an EphemeralResponse (store: false); rerun with store: true.',
+            );
+          }
+          if (typeof response.id !== 'string' || response.id.trim().length === 0) {
+            throw new TypeError('conversations.persist requires a StoredResponse with a valid id');
+          }
+          responseId = response.id;
+        } else {
+          throw new TypeError(
+            'conversations.persist requires a StoredResponse or stored response ID',
+          );
+        }
+
         const opts = persistOpts ?? {};
         const body = {
           x_alore: {
@@ -428,35 +593,53 @@ export function aloreClient(cfg: AloreClientConfig, tenancy: TenancyContext): Al
             ...(opts.allowAdvanced !== undefined ? { allow_advanced: opts.allowAdvanced } : {}),
           },
         };
-        await openai.post<typeof body, unknown>(
-          `/conversations/${encodeURIComponent(convId)}/items`,
-          {
-            ...toRequestOpts(reqOpts),
-            body,
-          },
-        );
+        await transport.requestVoid(`/conversations/${encodeURIComponent(convId)}/items`, {
+          method: 'POST',
+          body,
+          ...reqOpts,
+          requireFeatures: mergeRequiredFeatures(
+            ['conversations.persist@1'],
+            reqOpts?.requireFeatures,
+          ),
+        });
       },
     },
 
     responses: {
-      async readOnly<T = Record<string, unknown>>(
-        req: ReadOnlyResponseRequest,
-        opts?: AloreWriteOptions,
-      ): Promise<T> {
+      readOnly: readOnlyImpl as AloreClient['responses']['readOnly'],
+
+      readOnlyStream(req: ReadOnlyStreamRequest, opts?: AloreWriteOptions): TurnHandle {
         const { baseItemId, x_alore: existingExt, store, ...rest } = req;
-        const body = {
-          ...rest,
-          store: store ?? false,
-          x_alore: {
-            ...existingExt,
-            history: 'read_only',
-            ...(baseItemId !== undefined ? { base_item_id: baseItemId } : {}),
+        return startResponsesTurn(
+          transport,
+          {
+            ...rest,
+            store: store ?? false,
+            x_alore: {
+              ...existingExt,
+              history: 'read_only',
+              ...(baseItemId !== undefined ? { base_item_id: baseItemId } : {}),
+            },
           },
-        };
-        return openai.post<typeof body, T>('/responses', {
-          ...toRequestOpts(opts),
-          body,
-        });
+          {
+            ...opts,
+            requireFeatures: mergeRequiredFeatures(
+              ['responses.read_only@1'],
+              opts?.requireFeatures,
+            ),
+          },
+        );
+      },
+
+      streamTurn(req: StreamTurnRequest, opts?: AloreWriteOptions): TurnHandle {
+        return startResponsesTurn(transport, req, opts);
+      },
+
+      async replayEvents(
+        responseId: string,
+        opts?: { afterEventId?: string; signal?: AbortSignal } & AloreRequestOptions,
+      ): Promise<TurnState> {
+        return replayResponseEvents(transport, responseId, opts);
       },
     },
 
@@ -465,24 +648,26 @@ export function aloreClient(cfg: AloreClientConfig, tenancy: TenancyContext): Al
         req: DecisionRequest<C>,
         opts?: AloreWriteOptions,
       ): Promise<Decision<C>> {
-        return openai.post<DecisionRequest<C>, Decision<C>>('/decisions', {
-          ...toRequestOpts(opts),
+        return transport.requestJson<Decision<C>>('/decisions', {
+          method: 'POST',
           body: req,
+          ...opts,
         });
       },
 
       async feedback(id: string, correctChoice: string, opts?: AloreWriteOptions): Promise<void> {
-        await openai.post<{ correct_choice: string }, unknown>(
-          `/decisions/${encodeURIComponent(id)}/feedback`,
-          {
-            ...toRequestOpts(opts),
-            body: { correct_choice: correctChoice },
-          },
-        );
+        await transport.requestVoid(`/decisions/${encodeURIComponent(id)}/feedback`, {
+          method: 'POST',
+          body: { correct_choice: correctChoice },
+          ...opts,
+        });
       },
 
       async tasks(opts?: AloreRequestOptions): Promise<DecisionTasksResponse> {
-        return openai.get<unknown, DecisionTasksResponse>('/decisions/tasks', toRequestOpts(opts));
+        return transport.requestJson<DecisionTasksResponse>('/decisions/tasks', {
+          method: 'GET',
+          ...opts,
+        });
       },
     },
 
@@ -493,9 +678,12 @@ export function aloreClient(cfg: AloreClientConfig, tenancy: TenancyContext): Al
         opts?: Omit<AloreWriteOptions, 'idempotencyKey'>,
       ): Promise<Job<T>> {
         const validKey = assertIdempotencyKey(idempotencyKey);
-        return openai.post<JobRequest<T>, Job<T>>('/jobs', {
-          ...toRequestOpts({ ...opts, idempotencyKey: validKey }),
+        return transport.requestJson<Job<T>>('/jobs', {
+          method: 'POST',
           body: req,
+          ...opts,
+          idempotencyKey: validKey,
+          requireFeatures: mergeRequiredFeatures(['jobs@1'], opts?.requireFeatures),
         });
       },
 
@@ -503,30 +691,88 @@ export function aloreClient(cfg: AloreClientConfig, tenancy: TenancyContext): Al
         id: string,
         opts?: AloreRequestOptions,
       ): Promise<Job<T>> {
-        return openai.get<unknown, Job<T>>(`/jobs/${encodeURIComponent(id)}`, toRequestOpts(opts));
+        return transport.requestJson<Job<T>>(`/jobs/${encodeURIComponent(id)}`, {
+          method: 'GET',
+          ...opts,
+          requireFeatures: mergeRequiredFeatures(['jobs@1'], opts?.requireFeatures),
+        });
       },
 
       async cancel(id: string, opts?: AloreRequestOptions): Promise<void> {
-        await openai.delete<unknown, unknown>(
-          `/jobs/${encodeURIComponent(id)}`,
-          toRequestOpts(opts),
-        );
+        await transport.requestVoid(`/jobs/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+          ...opts,
+          requireFeatures: mergeRequiredFeatures(['jobs@1'], opts?.requireFeatures),
+        });
       },
     },
 
     async meta(opts?: AloreMetaOptions): Promise<AloreMeta> {
+      const now = Date.now();
+      const currentEpoch = getMetaCacheEpoch();
+      if (
+        !opts?.refresh &&
+        cachedMeta &&
+        cachedMeta.scopeKey === clientScopeKey &&
+        cachedMeta.epoch === currentEpoch &&
+        now < cachedMeta.expiresAt
+      ) {
+        return { contract: cachedMeta.meta.contract, features: [...cachedMeta.meta.features] };
+      }
+
+      if (!opts?.refresh && inflightMeta && inflightMeta.epoch === currentEpoch) {
+        const resolved = await inflightMeta.promise;
+        return { contract: resolved.contract, features: [...resolved.features] };
+      }
+
+      const requestEpoch = currentEpoch;
+      const fetchMeta = (async (): Promise<AloreMeta> => {
+        const response = await transport.requestRaw('/meta', {
+          method: 'GET',
+          headers: opts?.headers,
+          signal: opts?.signal,
+          timeout: opts?.timeout,
+          maxRetries: opts?.maxRetries,
+        });
+        const text = await response.text();
+        let res: unknown;
+        try {
+          res = JSON.parse(text);
+        } catch {
+          throw new AloreProtocolError('invalid_meta_json', 'GET /meta returned invalid JSON.');
+        }
+        assertAloreMeta(res);
+        assertCompatibleContract(res.contract, validated.minContract, validated.maxContract);
+        const snapshot: AloreMeta = { contract: res.contract, features: [...res.features] };
+
+        if (getMetaCacheEpoch() === requestEpoch) {
+          const defaultExpiry = Date.now() + validated.metaCacheTtlMs;
+          const expiresAt =
+            grantExpiryMs !== undefined ? Math.min(defaultExpiry, grantExpiryMs) : defaultExpiry;
+          const etag = response.headers.get('alore-features-etag')?.trim() ?? observedFeaturesEtag;
+          cachedMeta = {
+            scopeKey: clientScopeKey,
+            epoch: requestEpoch,
+            meta: snapshot,
+            expiresAt,
+            etag,
+          };
+        }
+        return snapshot;
+      })();
+
       if (!opts?.refresh) {
-        const cached = metaCache.get(metaCacheKey);
-        if (cached) {
-          return { contract: cached.contract, features: [...cached.features] };
+        inflightMeta = { epoch: requestEpoch, promise: fetchMeta };
+      }
+
+      try {
+        const snapshot = await fetchMeta;
+        return { contract: snapshot.contract, features: [...snapshot.features] };
+      } finally {
+        if (inflightMeta?.promise === fetchMeta) {
+          inflightMeta = null;
         }
       }
-      const res = await openai.get<unknown, unknown>('/meta', toRequestOpts(opts));
-      assertAloreMeta(res);
-      assertCompatibleContract(res.contract, validated.minContract);
-      const snapshot: AloreMeta = { contract: res.contract, features: [...res.features] };
-      metaCache.set(metaCacheKey, snapshot);
-      return { contract: snapshot.contract, features: [...snapshot.features] };
     },
   };
 }

@@ -449,6 +449,8 @@ test('extension helpers route through OpenAI generic post/get/delete with tenanc
     url: 'https://example.invalid/doc.pdf',
     sha256: sha,
     filename: 'doc.pdf',
+    mime_type: 'application/pdf',
+    bytes: 12,
   });
   assert.equal(fromUrl.id, 'f-url');
 

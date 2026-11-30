@@ -54,12 +54,14 @@ test('the committed openai.pinned.yaml and openapi.yaml equal the generated ones
   );
 });
 
-test('the contract version is the package version, in both places it is stamped', () => {
+test('the contract version is the package version, in all three places it is stamped', () => {
   const c = contract();
   const published = parse(text(FILES.openapi));
+  const asyncapi = parse(text(FILES.asyncapi));
   assert.equal(c.merged.info.version, c.version);
   assert.equal(published.info.version, c.version);
   assert.equal(published['x-alore-contract'].version, c.version);
+  assert.equal(asyncapi.info.version, c.version);
   assert.match(c.version, /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/);
 });
 

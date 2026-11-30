@@ -1,0 +1,12 @@
+{
+  "schema": "citation-extension.schema.json",
+  "valid": false,
+  "description": "Citation pages[] are 1-based and must reject page 0.",
+  "instance": {
+    "offset_unit": "utf8_bytes",
+    "start_index": 0,
+    "end_index": 5,
+    "pages": [0],
+    "file_id": "file_1"
+  }
+}

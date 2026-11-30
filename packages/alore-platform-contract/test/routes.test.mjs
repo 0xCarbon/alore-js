@@ -19,20 +19,40 @@ const find = (route) =>
 const count = (list, pick) =>
   list.reduce((acc, r) => ({ ...acc, [pick(r)]: (acc[pick(r)] ?? 0) + 1 }), {});
 
-test('routes/served.yaml lists 91 routes with the expected class counts', () => {
-  assert.equal(routes.served.length, 91);
+test('routes/served.yaml has no duplicates and classifies every Alore 1ed21f66 route', () => {
+  const keys = routes.served.map((r) => `${r.method} ${canonPath(r.path)}`);
+  assert.equal(new Set(keys).size, routes.served.length, 'no duplicate served route');
+  const plannedKeys = routes.planned.map((r) => `${r.method} ${canonPath(r.path)}`);
+  assert.equal(new Set(plannedKeys).size, routes.planned.length, 'no duplicate planned route');
+  for (const key of plannedKeys) {
+    assert.ok(!keys.includes(key), `route ${key} appears in both served and planned`);
+  }
   assert.deepEqual(
     count(routes.served, (r) => r.class),
     {
       openai: 37,
-      'x-alore-live': 9,
+      'x-alore-live': 20,
       'legacy-replaced': 3,
       'legacy-kept': 25,
       stub: 17,
     },
   );
-  const keys = routes.served.map((r) => `${r.method} ${canonPath(r.path)}`);
-  assert.equal(new Set(keys).size, 91, 'no duplicate route');
+  // Newly synced Alore 1ed21f66 router endpoints must be classified as served live
+  for (const mounted of [
+    'POST /ai/v1/orgs',
+    'GET /ai/v1/orgs',
+    'GET /ai/v1/orgs/{}',
+    'DELETE /ai/v1/orgs/{}',
+    'POST /ai/v1/decisions',
+    'GET /ai/v1/decisions/tasks',
+    'POST /ai/v1/decisions/{}/feedback',
+    'POST /ai/v1/systemone',
+    'POST /ai/v1/rerank',
+    'GET /ai/v1/files/{}/text',
+    'GET /ai/v1/files/{}/pages',
+  ]) {
+    assert.ok(keys.includes(mounted), `${mounted} must be in served.yaml`);
+  }
 });
 
 test('the route table carries nothing but contract fields', () => {
@@ -57,7 +77,7 @@ test('x-status counts match the class counts', () => {
   const served = routes.served.map(find);
   assert.deepEqual(
     count(served, (op) => op['x-status']),
-    { live: 71, stub: 17, 'legacy-replaced': 3 },
+    { live: 82, stub: 17, 'legacy-replaced': 3 },
   );
   assert.equal(
     routes.served.filter((r) => r.class === 'legacy-kept' && find(r)['x-status'] === 'live').length,
@@ -109,8 +129,17 @@ test('the fine-tuning stubs are the upstream operations under a router spelling'
   }
 });
 
-test('the planned list has 25 routes: GET /realtime is deliberately absent', () => {
-  assert.equal(routes.planned.length, 25);
+test('the planned list covers upcoming endpoints and deliberately omits GET /realtime', () => {
+  const plannedKeys = new Set(routes.planned.map((r) => `${r.method} ${canonPath(r.path)}`));
+  for (const expected of [
+    'GET /ai/v1/meta',
+    'GET /ai/v1/uploads/{}',
+    'GET /ai/v1/responses/{}/events',
+    'POST /ai/v1/search',
+    'GET /ai/v1/files/{}/pages/{}',
+  ]) {
+    assert.ok(plannedKeys.has(expected), `${expected} must be in planned.yaml`);
+  }
   assert.ok(!routes.planned.some((r) => /realtime/.test(r.path)));
 });
 
