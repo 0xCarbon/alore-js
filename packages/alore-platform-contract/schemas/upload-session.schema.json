@@ -28,17 +28,24 @@
       "enum": ["pending", "completed", "cancelled", "expired"]
     },
     "file_id": { "type": "string", "minLength": 1 },
-    "received_parts": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "required": ["part_id", "part_number", "bytes"],
-        "additionalProperties": false,
-        "properties": {
-          "part_id": { "type": "string", "minLength": 1 },
-          "part_number": { "type": "integer", "minimum": 1 },
-          "bytes": { "type": "integer", "minimum": 0 },
-          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+    "file": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["id", "object", "bytes", "created_at", "filename", "purpose", "status"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "object": { "type": "string", "enum": ["file"] },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "created_at": { "type": "integer", "minimum": 0 },
+        "filename": { "type": "string", "minLength": 1 },
+        "purpose": { "type": "string", "minLength": 1 },
+        "status": { "type": "string", "minLength": 1 },
+        "x_alore": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "status": { "type": "string", "minLength": 1 }
+          }
         }
       }
     },
@@ -46,6 +53,22 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "parts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "part_number", "bytes"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "part_number": { "type": "integer", "minimum": 1 },
+              "part_ordinal": { "type": "integer", "minimum": 1 },
+              "bytes": { "type": ["integer", "null"], "minimum": 0 },
+              "created_at": { "type": "integer", "minimum": 0 },
+              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+            }
+          }
+        },
         "upload_token": {
           "description": "Short-lived upload-scoped credential returned with Cache-Control: no-store.",
           "type": "string",

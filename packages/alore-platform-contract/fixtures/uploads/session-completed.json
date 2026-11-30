@@ -11,6 +11,15 @@
     "purpose": "assistants",
     "mime_type": "application/pdf",
     "status": "completed",
-    "file_id": "file_1"
+    "file_id": "file_1",
+    "file": {
+      "id": "file_1",
+      "object": "file",
+      "bytes": 16,
+      "created_at": 1700000005,
+      "filename": "brief.pdf",
+      "purpose": "assistants",
+      "status": "processed"
+    }
   }
 }

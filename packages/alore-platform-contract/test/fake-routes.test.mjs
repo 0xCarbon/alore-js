@@ -346,8 +346,9 @@ test('multipart uploads: wrong size, wrong md5, foreign part, cancel and expiry 
   const inspected = await call(baseURL, 'GET', path);
   assert.equal(inspected.status, 200);
   model.assertResponse('alore_get_uploads_upload_id', 200, inspected.json);
-  assert.equal(inspected.json.received_parts.length, 2);
-  assert.equal(inspected.json.received_parts[0].part_number, 1);
+  assert.equal(inspected.json.x_alore.parts.length, 2);
+  assert.equal(inspected.json.x_alore.parts[0].id, ids[0]);
+  assert.equal(inspected.json.x_alore.parts[0].part_number, 1);
 
   const cancelled = await call(baseURL, 'POST', `${path}/cancel`);
   model.assertResponse('cancelUpload', 200, cancelled.json);

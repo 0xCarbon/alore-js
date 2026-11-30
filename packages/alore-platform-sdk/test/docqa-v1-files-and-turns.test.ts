@@ -315,7 +315,18 @@ test('resumable upload: GET /uploads/{id} recovery, X-Alore-Part-Number, create-
             filename: 'doc.bin',
             purpose: 'assistants',
             status: 'pending',
-            received_parts: [{ part_id: 'part-existing-1', part_number: 1, bytes: 4 }],
+            file: null,
+            x_alore: {
+              parts: [
+                {
+                  id: 'part-existing-1',
+                  part_number: 1,
+                  part_ordinal: 1,
+                  bytes: 4,
+                  created_at: 1700000001,
+                },
+              ],
+            },
           });
         }
         if (method === 'POST' && path.endsWith('/parts')) {
@@ -434,6 +445,257 @@ test('resumable upload: GET /uploads/{id} recovery, X-Alore-Part-Number, create-
 
   await grantHandle.cancel();
   assert.equal(cancelCalled, true);
+});
+
+test('uploads.upload resumes against exact Alore GET /ai/v1/uploads/{id} x_alore.parts[] wire shape (rewindable and sized stream)', async () => {
+  const uploadedOrdinals: number[] = [];
+  let completedPartIds: string[] = [];
+
+  // Exact JSON payload emitted by Alore `render_upload` + `load_upload_parts_summary`
+  // (`uploads.rs:2353-2360, 2439-2455`).
+  const aloreGetUploadResponse = {
+    id: '01950000-0000-7000-8000-000000000001',
+    object: 'upload',
+    bytes: 12,
+    created_at: 1735689600,
+    expires_at: 1735693200,
+    filename: 'contract.pdf',
+    purpose: 'assistants',
+    status: 'pending',
+    file: null,
+    x_alore: {
+      parts: [
+        {
+          id: '01950000-0000-7000-8000-000000000101',
+          part_number: 1,
+          part_ordinal: 1,
+          bytes: 4,
+          created_at: 1735689601,
+        },
+        {
+          id: '01950000-0000-7000-8000-000000000102',
+          part_number: 2,
+          part_ordinal: 2,
+          bytes: 4,
+          created_at: 1735689602,
+        },
+      ],
+    },
+  };
+
+  const client = aloreClient(
+    {
+      baseURL: 'https://synthetic.invalid/ai/v1',
+      apiKey: 'sk-test',
+      minContract: '0.1.0-alpha.1',
+      maxRetries: 0,
+      fetch: async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        const method = init?.method ?? 'GET';
+        const headers = new Headers(init?.headers);
+
+        if (method === 'GET' && path === `/ai/v1/uploads/${aloreGetUploadResponse.id}`) {
+          return Response.json(aloreGetUploadResponse);
+        }
+        if (method === 'POST' && path.endsWith('/parts')) {
+          const partNum = Number(headers.get('x-alore-part-number'));
+          uploadedOrdinals.push(partNum);
+          return Response.json({ id: `01950000-0000-7000-8000-00000000010${partNum}` });
+        }
+        if (method === 'POST' && path.endsWith('/complete')) {
+          const body = JSON.parse(String(init?.body)) as { part_ids: string[] };
+          completedPartIds = body.part_ids;
+          return Response.json({
+            ...aloreGetUploadResponse,
+            status: 'completed',
+            file: {
+              id: '01950000-0000-7000-8000-000000000999',
+              object: 'file',
+              bytes: 12,
+              created_at: 1735689605,
+              filename: 'contract.pdf',
+              purpose: 'assistants',
+              status: 'processed',
+            },
+          });
+        }
+        return new Response('missing', { status: 404 });
+      },
+    },
+    { orgRef: 'org-1', subjectRef: 'user-1', dataClass: 'customer' },
+  );
+
+  const payload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+
+  // 1. Rewindable resume: skips already-acknowledged ordinals 1 and 2, uploads only ordinal 3
+  const rewindable = await client.uploads.upload(payload, {
+    uploadId: aloreGetUploadResponse.id,
+    filename: 'contract.pdf',
+    mimeType: 'application/pdf',
+    partSizeBytes: 4,
+    concurrency: 2,
+  }).result;
+  assert.equal(rewindable.fileId, '01950000-0000-7000-8000-000000000999');
+  assert.deepEqual(uploadedOrdinals, [3]);
+  assert.deepEqual(completedPartIds, [
+    '01950000-0000-7000-8000-000000000101',
+    '01950000-0000-7000-8000-000000000102',
+    '01950000-0000-7000-8000-000000000103',
+  ]);
+
+  // 2. Sized StreamUploadSource resume: also skips ordinals 1 and 2 via x_alore.parts[]
+  uploadedOrdinals.length = 0;
+  completedPartIds = [];
+  const sizedStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(payload.subarray(0, 6));
+      controller.enqueue(payload.subarray(6));
+      controller.close();
+    },
+  });
+  const streamed = await client.uploads.upload(
+    { kind: 'stream', stream: sizedStream, size: payload.byteLength },
+    {
+      uploadId: aloreGetUploadResponse.id,
+      filename: 'contract.pdf',
+      mimeType: 'application/pdf',
+      partSizeBytes: 4,
+    },
+  ).result;
+  assert.equal(streamed.fileId, '01950000-0000-7000-8000-000000000999');
+  assert.deepEqual(uploadedOrdinals, [3]);
+  assert.deepEqual(completedPartIds, [
+    '01950000-0000-7000-8000-000000000101',
+    '01950000-0000-7000-8000-000000000102',
+    '01950000-0000-7000-8000-000000000103',
+  ]);
+});
+
+test('stalled StreamUploadSource reads abort immediately and release reader lock on detach, cancel, and AbortSignal (sized and unsized)', async () => {
+  const makeStalledStream = (): {
+    stream: ReadableStream<Uint8Array>;
+    wasCancelled: () => boolean;
+  } => {
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start() {
+        // Intentionally never emits chunks or closes.
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    return { stream, wasCancelled: () => cancelled };
+  };
+
+  let cancelPosts = 0;
+  const client = aloreClient(
+    {
+      baseURL: 'https://synthetic.invalid/ai/v1',
+      apiKey: 'sk-test',
+      minContract: '0.1.0-alpha.1',
+      maxRetries: 0,
+      fetch: async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        const method = init?.method ?? 'GET';
+        if (method === 'POST' && path === '/ai/v1/uploads') {
+          return Response.json({
+            id: 'up-stalled-1',
+            object: 'upload',
+            bytes: 16,
+            created_at: 1700000000,
+            expires_at: 1700003600,
+            filename: 'stalled.bin',
+            purpose: 'assistants',
+            status: 'pending',
+            file: null,
+          });
+        }
+        if (method === 'POST' && path === '/ai/v1/uploads/up-stalled-1/cancel') {
+          cancelPosts += 1;
+          return Response.json({
+            id: 'up-stalled-1',
+            object: 'upload',
+            bytes: 16,
+            created_at: 1700000000,
+            expires_at: 1700003600,
+            filename: 'stalled.bin',
+            purpose: 'assistants',
+            status: 'cancelled',
+            file: null,
+          });
+        }
+        return new Response('unexpected', { status: 500 });
+      },
+    },
+    { orgRef: 'org-1', subjectRef: 'user-1', dataClass: 'customer' },
+  );
+
+  const settleWithin = async <T>(promise: Promise<T>, label: string): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), 1000);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  const modes: Array<'detach' | 'cancel' | 'signal'> = ['detach', 'cancel', 'signal'];
+  for (const sized of [true, false]) {
+    for (const mode of modes) {
+      cancelPosts = 0;
+      const { stream, wasCancelled } = makeStalledStream();
+      const ac = new AbortController();
+      const handle = client.uploads.upload(
+        sized ? { kind: 'stream', stream, size: 16 } : { kind: 'stream', stream },
+        {
+          filename: 'stalled.bin',
+          mimeType: 'application/octet-stream',
+          partSizeBytes: 8,
+          signal: mode === 'signal' ? ac.signal : undefined,
+        },
+      );
+
+      // For sized streams, wait until session creation finishes and reader.read() is locked & pending.
+      if (sized) {
+        await settleWithin(handle.uploadIdPromise, 'sized uploadIdPromise');
+      }
+      // Give microtasks a turn so reader.read() is definitely awaiting on the stalled stream.
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 15);
+      });
+      assert.equal(stream.locked, true, `expected stream locked before ${mode} (sized=${sized})`);
+
+      if (mode === 'detach') {
+        handle.detach();
+      } else if (mode === 'cancel') {
+        await settleWithin(handle.cancel(), `handle.cancel() (sized=${sized})`);
+      } else {
+        ac.abort(new DOMException('Caller aborted stalled stream', 'AbortError'));
+      }
+
+      await assert.rejects(
+        () => settleWithin(handle.result, `handle.result (${mode}, sized=${sized})`),
+        (err: unknown) => err instanceof Error && err.name === 'AbortError',
+      );
+      assert.equal(stream.locked, false, `reader lock must be released (${mode}, sized=${sized})`);
+      assert.equal(
+        wasCancelled(),
+        true,
+        `underlying stream must be cancelled (${mode}, sized=${sized})`,
+      );
+      if (mode === 'cancel' && sized) {
+        assert.equal(cancelPosts, 1);
+      } else {
+        assert.equal(cancelPosts, 0);
+      }
+    }
+  }
 });
 
 // ---------------------------------------------------------------- Paginated vectorStores.search

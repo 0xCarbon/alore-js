@@ -655,16 +655,21 @@ export function createFake(options = {}) {
       purpose: rec.purpose,
       mime_type: rec.mime_type,
       status: rec.status,
+      file: rec.file ? fileObject(files.get(rec.file) ?? rec.fileSnapshot) : null,
       ...(rec.file ? { file_id: rec.file } : {}),
-      received_parts: rec.parts.map((partId) => {
-        const p = parts.get(partId);
-        return {
-          part_id: p.id,
-          part_number: p.part_number,
-          bytes: p.data.length,
-          sha256: p.sha256,
-        };
-      }),
+      x_alore: {
+        parts: rec.parts.map((partId) => {
+          const p = parts.get(partId);
+          return {
+            id: p.id,
+            part_number: p.part_number,
+            part_ordinal: p.part_number,
+            bytes: p.data.length,
+            created_at: p.created_at,
+            sha256: p.sha256,
+          };
+        }),
+      },
     });
   });
   behaviours.set('addUploadPart', ({ params, form, headers }) => {

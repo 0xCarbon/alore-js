@@ -11,15 +11,18 @@
     "purpose": "assistants",
     "mime_type": "application/pdf",
     "status": "pending",
-    "received_parts": [
-      {
-        "part_id": "part_1",
-        "part_number": 1,
-        "bytes": 8,
-        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-      }
-    ],
+    "file": null,
     "x_alore": {
+      "parts": [
+        {
+          "id": "part_1",
+          "part_number": 1,
+          "part_ordinal": 1,
+          "bytes": 8,
+          "created_at": 1700000001,
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ],
       "upload_token": "utok_opaque",
       "part_size_bytes": 8388608,
       "max_part_bytes": 67108864

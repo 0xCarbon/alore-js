@@ -340,9 +340,11 @@ export interface StreamUploadSource {
 export type UploadSource = Blob | Uint8Array | RangeUploadSource | StreamUploadSource;
 
 export interface UploadReceivedPart {
-  part_id: string;
+  id: string;
   part_number: number;
-  bytes: number;
+  part_ordinal?: number;
+  bytes: number | null;
+  created_at?: number;
   sha256?: string;
 }
 
@@ -358,8 +360,8 @@ export interface UploadSession {
   status: 'pending' | 'completed' | 'cancelled' | 'expired';
   file_id?: string;
   file?: AloreFileObject | null;
-  received_parts?: UploadReceivedPart[];
   x_alore?: {
+    parts?: UploadReceivedPart[];
     upload_token?: string;
     part_size_bytes?: number;
     max_part_bytes?: number;

@@ -530,11 +530,42 @@ function getRewindableSize(source: UploadSource): number | null {
   return null;
 }
 
+async function readChunkAbortable(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal: AbortSignal,
+): Promise<{ done: boolean; value?: Uint8Array }> {
+  const abortError = (): unknown => signal.reason ?? new DOMException('Aborted', 'AbortError');
+  if (signal.aborted) {
+    reader.cancel(abortError()).catch(() => {});
+    throw abortError();
+  }
+  const readPromise = reader.read();
+  // Prevent unhandled rejections if abort wins the race and cancel/releaseLock settles readPromise later.
+  readPromise.catch(() => {});
+  let onAbort: (() => void) | undefined;
+  try {
+    return await new Promise<{ done: boolean; value?: Uint8Array }>((resolve, reject) => {
+      onAbort = () => {
+        const err = abortError();
+        reader.cancel(err).catch(() => {});
+        reject(err);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      readPromise.then(resolve, reject);
+    });
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+}
+
 async function readSliceAsBlob(
   source: Blob | Uint8Array | RangeUploadSource,
   start: number,
   end: number,
   mimeType: string,
+  signal: AbortSignal,
 ): Promise<Blob> {
   if (source instanceof Uint8Array) {
     const view = source.subarray(start, end);
@@ -558,13 +589,27 @@ async function readSliceAsBlob(
   const reader = chunk.getReader();
   const pieces: Uint8Array[] = [];
   let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      pieces.push(value);
-      total += value.byteLength;
+  let streamDone = false;
+  try {
+    for (;;) {
+      const { done, value } = await readChunkAbortable(reader, signal);
+      if (done) {
+        streamDone = true;
+        break;
+      }
+      if (value) {
+        pieces.push(value);
+        total += value.byteLength;
+      }
     }
+  } finally {
+    if (!streamDone) {
+      const reason = signal.aborted
+        ? (signal.reason ?? new DOMException('Aborted', 'AbortError'))
+        : undefined;
+      reader.cancel(reason).catch(() => {});
+    }
+    reader.releaseLock();
   }
   const merged = new Uint8Array(total);
   let offset = 0;
@@ -848,8 +893,9 @@ export function startResumableUpload(
           `Upload ${session.id} expects ${session.bytes} bytes, but provided source has ${totalBytes} bytes; start a fresh upload.`,
         );
       }
-      for (const received of session.received_parts ?? []) {
-        ackedByOrdinal.set(received.part_number, received);
+      for (const received of session.x_alore?.parts ?? []) {
+        const ordinal = received.part_ordinal ?? received.part_number;
+        ackedByOrdinal.set(ordinal, received);
       }
     } else if (opts.createGrant) {
       const redeemed = await redeemUploadGrant(transport, {
@@ -947,7 +993,7 @@ export function startResumableUpload(
       nextOrdinal += 1;
       const existing = ackedByOrdinal.get(ordinal);
       if (existing && existing.bytes === partBytes.byteLength) {
-        orderedPartIds.push(existing.part_id);
+        orderedPartIds.push(existing.id);
         uploadedBytes += existing.bytes;
       } else {
         const partId = await uploadBufferPartWithRetry(session.id, ordinal, partBytes);
@@ -979,13 +1025,14 @@ export function startResumableUpload(
     };
 
     const reader = streamSource.stream.getReader();
+    let streamDone = false;
     try {
       for (;;) {
-        if (localAbort.signal.aborted) {
-          throw localAbort.signal.reason ?? new DOMException('Aborted', 'AbortError');
+        const { done, value } = await readChunkAbortable(reader, localAbort.signal);
+        if (done) {
+          streamDone = true;
+          break;
         }
-        const { done, value } = await reader.read();
-        if (done) break;
         if (value && value.byteLength > 0) {
           totalStreamed += value.byteLength;
           if (totalStreamed > declaredBytes) {
@@ -1015,6 +1062,12 @@ export function startResumableUpload(
         }
       }
     } finally {
+      if (!streamDone) {
+        const reason = localAbort.signal.aborted
+          ? (localAbort.signal.reason ?? new DOMException('Aborted', 'AbortError'))
+          : undefined;
+        reader.cancel(reason).catch(() => {});
+      }
       reader.releaseLock();
     }
 
@@ -1045,13 +1098,14 @@ export function startResumableUpload(
       const chunks: Uint8Array[] = [];
       let totalSize = 0;
       const reader = source.stream.getReader();
+      let streamDone = false;
       try {
         for (;;) {
-          if (localAbort.signal.aborted) {
-            throw localAbort.signal.reason ?? new DOMException('Aborted', 'AbortError');
+          const { done, value } = await readChunkAbortable(reader, localAbort.signal);
+          if (done) {
+            streamDone = true;
+            break;
           }
-          const { done, value } = await reader.read();
-          if (done) break;
           if (value && value.byteLength > 0) {
             if (totalSize + value.byteLength > maxStreamBufferBytes) {
               await reader.cancel().catch(() => {});
@@ -1065,6 +1119,12 @@ export function startResumableUpload(
           }
         }
       } finally {
+        if (!streamDone) {
+          const reason = localAbort.signal.aborted
+            ? (localAbort.signal.reason ?? new DOMException('Aborted', 'AbortError'))
+            : undefined;
+          reader.cancel(reason).catch(() => {});
+        }
         reader.releaseLock();
       }
       const merged = new Uint8Array(totalSize);
@@ -1105,7 +1165,7 @@ export function startResumableUpload(
       const expectedSliceBytes = end - start;
       const existing = ackedByOrdinal.get(ordinal);
       if (existing && existing.bytes === expectedSliceBytes) {
-        partIdsByOrdinal.set(ordinal, existing.part_id);
+        partIdsByOrdinal.set(ordinal, existing.id);
         uploadedBytes += existing.bytes;
       } else {
         missingOrdinals.push(ordinal);
@@ -1165,7 +1225,13 @@ export function startResumableUpload(
           if (localAbort.signal.aborted) {
             throw localAbort.signal.reason ?? new DOMException('Aborted', 'AbortError');
           }
-          const blob = await readSliceAsBlob(rewindable, start, end, opts.mimeType);
+          const blob = await readSliceAsBlob(
+            rewindable,
+            start,
+            end,
+            opts.mimeType,
+            localAbort.signal,
+          );
           try {
             const partId = await uploadSinglePart(session.id, ordinal, blob);
             partIdsByOrdinal.set(ordinal, partId);
