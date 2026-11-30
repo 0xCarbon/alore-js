@@ -1,3 +1,4 @@
+import { sha256Hex } from './crypto.js';
 import { AloreProblemError, AloreProtocolError } from './errors.js';
 import { assertIdempotencyKey } from './idempotency.js';
 import type { AloreTransport } from './transport.js';
@@ -560,30 +561,24 @@ async function readChunkAbortable(
   }
 }
 
-async function readSliceAsBlob(
+async function readSliceAsUint8Array(
   source: Blob | Uint8Array | RangeUploadSource,
   start: number,
   end: number,
-  mimeType: string,
   signal: AbortSignal,
-): Promise<Blob> {
+): Promise<Uint8Array> {
   if (source instanceof Uint8Array) {
-    const view = source.subarray(start, end);
-    const copy = new Uint8Array(view.byteLength);
-    copy.set(view);
-    return new Blob([copy], { type: mimeType });
+    return source.subarray(start, end);
   }
   if (typeof Blob !== 'undefined' && source instanceof Blob) {
-    return source.slice(start, end, mimeType);
+    return new Uint8Array(await source.slice(start, end).arrayBuffer());
   }
   const chunk = await source.slice(start, end);
   if (chunk instanceof Uint8Array) {
-    const copy = new Uint8Array(chunk.byteLength);
-    copy.set(chunk);
-    return new Blob([copy], { type: mimeType });
+    return chunk;
   }
   if (!('getReader' in chunk)) {
-    return chunk;
+    return new Uint8Array(await chunk.arrayBuffer());
   }
   // ReadableStream<Uint8Array> returned by range reader
   const reader = chunk.getReader();
@@ -617,11 +612,54 @@ async function readSliceAsBlob(
     merged.set(piece, offset);
     offset += piece.byteLength;
   }
-  return new Blob([merged], { type: mimeType });
+  return merged;
+}
+
+async function readSliceAsBlob(
+  source: Blob | Uint8Array | RangeUploadSource,
+  start: number,
+  end: number,
+  mimeType: string,
+  signal: AbortSignal,
+): Promise<Blob> {
+  if (typeof Blob !== 'undefined' && source instanceof Blob) {
+    return source.slice(start, end, mimeType);
+  }
+  const bytes = await readSliceAsUint8Array(source, start, end, signal);
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return new Blob([copy], { type: mimeType });
+}
+
+function verifyResumedPartIntegrity(
+  uploadId: string,
+  ordinal: number,
+  existing: UploadReceivedPart,
+  localBytes: Uint8Array,
+): void {
+  if (existing.bytes !== localBytes.byteLength) {
+    throw new AloreProtocolError(
+      'resume_source_mismatch',
+      `Upload ${uploadId} part ${ordinal} expects ${String(existing.bytes)} bytes, but local source part has ${localBytes.byteLength} bytes; start a fresh upload.`,
+    );
+  }
+  if (typeof existing.sha256 !== 'string' || existing.sha256.trim().length === 0) {
+    throw new AloreProtocolError(
+      'resume_source_mismatch',
+      `Upload ${uploadId} part ${ordinal} is missing x_alore.parts[].sha256 integrity digest; cannot safely reuse acknowledged part — start a fresh upload.`,
+    );
+  }
+  const localSha256 = sha256Hex(localBytes);
+  if (localSha256 !== existing.sha256.trim().toLowerCase()) {
+    throw new AloreProtocolError(
+      'resume_source_mismatch',
+      `Upload ${uploadId} part ${ordinal} content SHA-256 differs from acknowledged server part; start a fresh upload.`,
+    );
+  }
 }
 
 /**
- * Redeem a one-use create grant on `POST /uploads` and extract any in-memory upload-scoped
+ * Redeem a one-use create grant on `POST /uploads` and extract the required in-memory upload-scoped
  * session credential (`x_alore.upload_token`). Credentials stay strictly in memory.
  */
 export async function redeemUploadGrant(
@@ -635,7 +673,7 @@ export async function redeemUploadGrant(
     idempotencyKey?: string;
     signal?: AbortSignal;
   },
-): Promise<{ session: UploadSession; uploadToken: string | undefined }> {
+): Promise<{ session: UploadSession; uploadToken: string }> {
   if (typeof params.createGrant !== 'string' || params.createGrant.trim().length === 0) {
     throw new TypeError('createGrant must be a non-empty string');
   }
@@ -652,9 +690,13 @@ export async function redeemUploadGrant(
     },
   });
   const uploadToken =
-    typeof session.x_alore?.upload_token === 'string' && session.x_alore.upload_token.length > 0
-      ? session.x_alore.upload_token
-      : undefined;
+    typeof session.x_alore?.upload_token === 'string' ? session.x_alore.upload_token.trim() : '';
+  if (uploadToken.length === 0) {
+    throw new AloreProtocolError(
+      'missing_upload_token',
+      `POST /uploads with createGrant did not return a non-empty x_alore.upload_token for upload ${session.id}.`,
+    );
+  }
   return { session, uploadToken };
 }
 
@@ -992,9 +1034,10 @@ export function startResumableUpload(
       const ordinal = nextOrdinal;
       nextOrdinal += 1;
       const existing = ackedByOrdinal.get(ordinal);
-      if (existing && existing.bytes === partBytes.byteLength) {
+      if (existing) {
+        verifyResumedPartIntegrity(session.id, ordinal, existing, partBytes);
         orderedPartIds.push(existing.id);
-        uploadedBytes += existing.bytes;
+        uploadedBytes += partBytes.byteLength;
       } else {
         const partId = await uploadBufferPartWithRetry(session.id, ordinal, partBytes);
         orderedPartIds.push(partId);
@@ -1036,7 +1079,7 @@ export function startResumableUpload(
         if (value && value.byteLength > 0) {
           totalStreamed += value.byteLength;
           if (totalStreamed > declaredBytes) {
-            await reader.cancel().catch(() => {});
+            reader.cancel().catch(() => {});
             throw new AloreProtocolError(
               'stream_length_mismatch',
               `Stream yielded more than declared size ${declaredBytes} bytes.`,
@@ -1108,7 +1151,7 @@ export function startResumableUpload(
           }
           if (value && value.byteLength > 0) {
             if (totalSize + value.byteLength > maxStreamBufferBytes) {
-              await reader.cancel().catch(() => {});
+              reader.cancel().catch(() => {});
               throw new AloreProtocolError(
                 'stream_buffer_limit_exceeded',
                 `Unsized stream exceeded maxStreamBufferBytes (${maxStreamBufferBytes} bytes); provide StreamUploadSource.size or use a rewindable RangeUploadSource/Blob.`,
@@ -1162,11 +1205,12 @@ export function startResumableUpload(
     for (let ordinal = 1; ordinal <= totalParts; ordinal += 1) {
       const start = (ordinal - 1) * partSizeBytes;
       const end = Math.min(totalBytes, start + partSizeBytes);
-      const expectedSliceBytes = end - start;
       const existing = ackedByOrdinal.get(ordinal);
-      if (existing && existing.bytes === expectedSliceBytes) {
+      if (existing) {
+        const localSlice = await readSliceAsUint8Array(rewindable, start, end, localAbort.signal);
+        verifyResumedPartIntegrity(session.id, ordinal, existing, localSlice);
         partIdsByOrdinal.set(ordinal, existing.id);
-        uploadedBytes += existing.bytes;
+        uploadedBytes += localSlice.byteLength;
       } else {
         missingOrdinals.push(ordinal);
       }

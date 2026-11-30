@@ -835,6 +835,17 @@ export function extractAssistantsAnswerExtension(
     scope = { pending: answer.scope.pending, searched: answer.scope.searched };
   }
 
+  let rerank: AssistantsAnswerExtension['rerank'];
+  if (answer.rerank !== undefined) {
+    if (answer.rerank !== 'full' && answer.rerank !== 'partial' && answer.rerank !== 'skipped') {
+      throw new AloreProtocolError(
+        'invalid_assistants_answer_rerank',
+        `x_alore.answer.rerank must be one of "full", "partial", or "skipped", got ${JSON.stringify(answer.rerank)}.`,
+      );
+    }
+    rerank = answer.rerank;
+  }
+
   let actions: AssistantsAnswerExtension['actions'];
   if (answer.actions !== undefined) {
     if (!Array.isArray(answer.actions)) {
@@ -844,17 +855,21 @@ export function extractAssistantsAnswerExtension(
       );
     }
     actions = answer.actions.map((entry, idx) => {
-      if (!isPlainObject(entry) || typeof entry.type !== 'string' || entry.type.length === 0) {
+      if (
+        !isPlainObject(entry) ||
+        typeof entry.id !== 'string' ||
+        entry.id.length === 0 ||
+        typeof entry.label !== 'string' ||
+        entry.label.length === 0
+      ) {
         throw new AloreProtocolError(
           'invalid_assistants_answer_action',
-          `x_alore.answer.actions[${idx}] must be an object with non-empty string "type".`,
+          `x_alore.answer.actions[${idx}] must be an object with non-empty string "id" and "label".`,
         );
       }
       return {
-        type: entry.type,
-        ...(typeof entry.label === 'string' && entry.label.length > 0
-          ? { label: entry.label }
-          : {}),
+        id: entry.id,
+        label: entry.label,
         ...(typeof entry.reason === 'string' && entry.reason.length > 0
           ? { reason: entry.reason }
           : {}),
@@ -872,7 +887,7 @@ export function extractAssistantsAnswerExtension(
       ? { context_source: answer.context_source }
       : {}),
     ...(scope !== undefined ? { scope } : {}),
-    ...(typeof answer.rerank === 'boolean' ? { rerank: answer.rerank } : {}),
+    ...(rerank !== undefined ? { rerank } : {}),
     ...(typeof answer.effort === 'string' && answer.effort.length > 0
       ? { effort: answer.effort }
       : {}),

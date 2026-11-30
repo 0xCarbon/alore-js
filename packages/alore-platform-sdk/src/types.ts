@@ -740,9 +740,11 @@ export interface AssistantsAnswerScope {
   searched: number;
 }
 
+export type AssistantsAnswerRerankStatus = 'full' | 'partial' | 'skipped';
+
 export interface AssistantsAnswerAction {
-  type: string;
-  label?: string;
+  id: string;
+  label: string;
   reason?: string;
 }
 
@@ -750,7 +752,7 @@ export interface AssistantsAnswerExtension {
   mode?: string;
   context_source?: string;
   scope?: AssistantsAnswerScope;
-  rerank?: boolean;
+  rerank?: AssistantsAnswerRerankStatus;
   effort?: string;
   effort_source?: string;
   calls: AssistantsAnswerCalls;

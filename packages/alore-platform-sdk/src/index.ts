@@ -88,6 +88,7 @@ export {
   type AssistantsAnswerAction,
   type AssistantsAnswerCalls,
   type AssistantsAnswerExtension,
+  type AssistantsAnswerRerankStatus,
   type AssistantsAnswerScope,
   type BaseResponseRecord,
   type CanonicalContextImagesPolicy,

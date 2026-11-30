@@ -26,6 +26,7 @@ api
 apikey
 apnz
 approve
+Aprofundar
 apps
 arbitrumone
 Arrayto
@@ -290,6 +291,7 @@ pancakeswap
 passwordless
 pdfjs
 pegar
+pesquisa
 photografos
 picsum
 pinnie

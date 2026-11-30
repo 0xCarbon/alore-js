@@ -17,7 +17,10 @@
         "searched": { "type": "integer", "minimum": 0 }
       }
     },
-    "rerank": { "type": "boolean" },
+    "rerank": {
+      "type": "string",
+      "enum": ["full", "partial", "skipped"]
+    },
     "effort": { "type": "string", "minLength": 1 },
     "effort_source": { "type": "string", "minLength": 1 },
     "calls": {
@@ -36,10 +39,10 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["type"],
+        "required": ["id", "label"],
         "additionalProperties": false,
         "properties": {
-          "type": { "type": "string", "minLength": 1 },
+          "id": { "type": "string", "minLength": 1 },
           "label": { "type": "string", "minLength": 1 },
           "reason": { "type": "string", "minLength": 1 }
         }

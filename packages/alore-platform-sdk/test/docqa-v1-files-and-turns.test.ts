@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { aloreBrowserClient } from '../src/browser.js';
+import { sha256Hex } from '../src/crypto.js';
 import {
   aloreClient,
   AloreConflictError,
@@ -323,6 +324,7 @@ test('resumable upload: GET /uploads/{id} recovery, X-Alore-Part-Number, create-
                   part_number: 1,
                   part_ordinal: 1,
                   bytes: 4,
+                  sha256: sha256Hex(new Uint8Array([0, 1, 2, 3])),
                   created_at: 1700000001,
                 },
               ],
@@ -451,8 +453,10 @@ test('uploads.upload resumes against exact Alore GET /ai/v1/uploads/{id} x_alore
   const uploadedOrdinals: number[] = [];
   let completedPartIds: string[] = [];
 
+  const payload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+
   // Exact JSON payload emitted by Alore `render_upload` + `load_upload_parts_summary`
-  // (`uploads.rs:2353-2360, 2439-2455`).
+  // (`uploads.rs:2353-2360, 2439-2455`), including per-part `sha256` integrity digests.
   const aloreGetUploadResponse = {
     id: '01950000-0000-7000-8000-000000000001',
     object: 'upload',
@@ -470,6 +474,7 @@ test('uploads.upload resumes against exact Alore GET /ai/v1/uploads/{id} x_alore
           part_number: 1,
           part_ordinal: 1,
           bytes: 4,
+          sha256: sha256Hex(payload.subarray(0, 4)),
           created_at: 1735689601,
         },
         {
@@ -477,6 +482,7 @@ test('uploads.upload resumes against exact Alore GET /ai/v1/uploads/{id} x_alore
           part_number: 2,
           part_ordinal: 2,
           bytes: 4,
+          sha256: sha256Hex(payload.subarray(4, 8)),
           created_at: 1735689602,
         },
       ],
@@ -524,8 +530,6 @@ test('uploads.upload resumes against exact Alore GET /ai/v1/uploads/{id} x_alore
     },
     { orgRef: 'org-1', subjectRef: 'user-1', dataClass: 'customer' },
   );
-
-  const payload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
 
   // 1. Rewindable resume: skips already-acknowledged ordinals 1 and 2, uploads only ordinal 3
   const rewindable = await client.uploads.upload(payload, {
@@ -696,6 +700,298 @@ test('stalled StreamUploadSource reads abort immediately and release reader lock
       }
     }
   }
+});
+
+test('oversized StreamUploadSource rejects immediately even when reader.cancel() never settles (sized and unsized)', async () => {
+  const settleWithin = async <T>(promise: Promise<T>, label: string): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), 1000);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  const client = aloreClient(
+    {
+      baseURL: 'https://synthetic.invalid/ai/v1',
+      apiKey: 'sk-test',
+      minContract: '0.1.0-alpha.1',
+      maxRetries: 0,
+      fetch: async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        const method = init?.method ?? 'GET';
+        if (method === 'POST' && path === '/ai/v1/uploads') {
+          return Response.json({
+            id: 'up-oversized-1',
+            object: 'upload',
+            bytes: 4,
+            created_at: 1700000000,
+            expires_at: 1700003600,
+            filename: 'oversized.bin',
+            purpose: 'assistants',
+            status: 'pending',
+            file: null,
+          });
+        }
+        return new Response('unexpected', { status: 500 });
+      },
+    },
+    { orgRef: 'org-1', subjectRef: 'user-1', dataClass: 'customer' },
+  );
+
+  // 1. Sized stream exceeding declared size with a never-resolving cancel() callback
+  let sizedCancelInvoked = false;
+  const oversizedSized = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new Uint8Array([1, 2, 3, 4, 5, 6]));
+    },
+    cancel() {
+      sizedCancelInvoked = true;
+      return new Promise<void>(() => {
+        // Intentionally never settles.
+      });
+    },
+  });
+  await assert.rejects(
+    () =>
+      settleWithin(
+        client.uploads.upload(
+          { kind: 'stream', stream: oversizedSized, size: 4 },
+          {
+            filename: 'oversized.bin',
+            mimeType: 'application/octet-stream',
+            partSizeBytes: 4,
+          },
+        ).result,
+        'sized stream_length_mismatch',
+      ),
+    (err: unknown) => err instanceof AloreProtocolError && err.code === 'stream_length_mismatch',
+  );
+  assert.equal(sizedCancelInvoked, true);
+  assert.equal(oversizedSized.locked, false);
+
+  // 2. Unsized stream exceeding maxStreamBufferBytes with a never-resolving cancel() callback
+  let unsizedCancelInvoked = false;
+  const oversizedUnsized = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]));
+    },
+    cancel() {
+      unsizedCancelInvoked = true;
+      return new Promise<void>(() => {
+        // Intentionally never settles.
+      });
+    },
+  });
+  await assert.rejects(
+    () =>
+      settleWithin(
+        client.uploads.upload(
+          { kind: 'stream', stream: oversizedUnsized },
+          {
+            filename: 'oversized.bin',
+            mimeType: 'application/octet-stream',
+            maxStreamBufferBytes: 8,
+          },
+        ).result,
+        'unsized stream_buffer_limit_exceeded',
+      ),
+    (err: unknown) =>
+      err instanceof AloreProtocolError && err.code === 'stream_buffer_limit_exceeded',
+  );
+  assert.equal(unsizedCancelInvoked, true);
+  assert.equal(oversizedUnsized.locked, false);
+});
+
+test('uploads.upload refuses to reuse acknowledged parts when local bytes changed (same length) or sha256 is absent (rewindable and sized stream)', async () => {
+  const original = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  // Identical byte length (8), different part-1 content!
+  const tampered = new Uint8Array([9, 9, 9, 9, 5, 6, 7, 8]);
+  let partPosts = 0;
+  let completePosts = 0;
+
+  const client = aloreClient(
+    {
+      baseURL: 'https://synthetic.invalid/ai/v1',
+      apiKey: 'sk-test',
+      minContract: '0.1.0-alpha.1',
+      maxRetries: 0,
+      fetch: async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        const method = init?.method ?? 'GET';
+        if (method === 'GET' && path === '/ai/v1/uploads/up-digest-check') {
+          return Response.json({
+            id: 'up-digest-check',
+            object: 'upload',
+            bytes: 8,
+            created_at: 1700000000,
+            expires_at: 1700003600,
+            filename: 'doc.bin',
+            purpose: 'assistants',
+            status: 'pending',
+            file: null,
+            x_alore: {
+              parts: [
+                {
+                  id: 'part-orig-1',
+                  part_number: 1,
+                  part_ordinal: 1,
+                  bytes: 4,
+                  sha256: sha256Hex(original.subarray(0, 4)),
+                },
+              ],
+            },
+          });
+        }
+        if (method === 'GET' && path === '/ai/v1/uploads/up-missing-digest') {
+          return Response.json({
+            id: 'up-missing-digest',
+            object: 'upload',
+            bytes: 8,
+            created_at: 1700000000,
+            expires_at: 1700003600,
+            filename: 'doc.bin',
+            purpose: 'assistants',
+            status: 'pending',
+            file: null,
+            x_alore: {
+              parts: [{ id: 'part-no-hash-1', part_number: 1, part_ordinal: 1, bytes: 4 }],
+            },
+          });
+        }
+        if (method === 'POST' && path.endsWith('/parts')) {
+          partPosts += 1;
+          return Response.json({ id: 'part-should-not-happen' });
+        }
+        if (method === 'POST' && path.endsWith('/complete')) {
+          completePosts += 1;
+          return Response.json({ id: 'up-digest-check', status: 'completed' });
+        }
+        return new Response('missing', { status: 404 });
+      },
+    },
+    { orgRef: 'org-1', subjectRef: 'user-1', dataClass: 'customer' },
+  );
+
+  // 1. Rewindable resume with different same-length bytes must fail closed
+  await assert.rejects(
+    () =>
+      client.uploads.upload(tampered, {
+        uploadId: 'up-digest-check',
+        filename: 'doc.bin',
+        mimeType: 'application/octet-stream',
+        partSizeBytes: 4,
+      }).result,
+    (err: unknown) => err instanceof AloreProtocolError && err.code === 'resume_source_mismatch',
+  );
+
+  // 2. Sized stream resume with different same-length bytes must fail closed
+  const tamperedStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(tampered);
+      controller.close();
+    },
+  });
+  await assert.rejects(
+    () =>
+      client.uploads.upload(
+        { kind: 'stream', stream: tamperedStream, size: tampered.byteLength },
+        {
+          uploadId: 'up-digest-check',
+          filename: 'doc.bin',
+          mimeType: 'application/octet-stream',
+          partSizeBytes: 4,
+        },
+      ).result,
+    (err: unknown) => err instanceof AloreProtocolError && err.code === 'resume_source_mismatch',
+  );
+
+  // 3. Server response omitting sha256 on acknowledged part must fail closed (never reuse by size alone)
+  await assert.rejects(
+    () =>
+      client.uploads.upload(original, {
+        uploadId: 'up-missing-digest',
+        filename: 'doc.bin',
+        mimeType: 'application/octet-stream',
+        partSizeBytes: 4,
+      }).result,
+    (err: unknown) => err instanceof AloreProtocolError && err.code === 'resume_source_mismatch',
+  );
+
+  assert.equal(partPosts, 0);
+  assert.equal(completePosts, 0);
+});
+
+test('createGrant upload fails closed with missing_upload_token when POST /uploads omits x_alore.upload_token (zero /parts or fallback auth sends)', async () => {
+  const requests: Array<{
+    method: string;
+    path: string;
+    auth: string | null;
+    grant: string | null;
+  }> = [];
+
+  const client = aloreClient(
+    {
+      baseURL: 'https://synthetic.invalid/ai/v1',
+      apiKey: 'sk-default-secret-must-not-be-used',
+      minContract: '0.1.0-alpha.1',
+      maxRetries: 0,
+      fetch: async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        const method = init?.method ?? 'GET';
+        const headers = new Headers(init?.headers);
+        requests.push({
+          method,
+          path,
+          auth: headers.get('authorization'),
+          grant: headers.get('x-alore-grant'),
+        });
+        if (method === 'POST' && path === '/ai/v1/uploads') {
+          return Response.json({
+            id: 'up-no-token-1',
+            object: 'upload',
+            bytes: 8,
+            created_at: 1700000000,
+            expires_at: 1700003600,
+            filename: 'doc.bin',
+            purpose: 'assistants',
+            status: 'pending',
+            file: null,
+          });
+        }
+        return new Response('unexpected', { status: 500 });
+      },
+    },
+    {
+      orgRef: 'org-1',
+      subjectRef: 'user-1',
+      dataClass: 'customer',
+      grant: 'default-tenancy-grant-must-not-be-used',
+    },
+  );
+
+  await assert.rejects(
+    () =>
+      client.uploads.upload(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]), {
+        filename: 'doc.bin',
+        mimeType: 'application/octet-stream',
+        partSizeBytes: 4,
+        createGrant: 'one-use-create-grant',
+      }).result,
+    (err: unknown) => err instanceof AloreProtocolError && err.code === 'missing_upload_token',
+  );
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0]?.method, 'POST');
+  assert.equal(requests[0]?.path, '/ai/v1/uploads');
+  assert.equal(requests[0]?.auth, null);
+  assert.equal(requests[0]?.grant, 'one-use-create-grant');
 });
 
 // ---------------------------------------------------------------- Paginated vectorStores.search
@@ -1018,11 +1314,11 @@ test('citation mapper handles A😀éZ under utf8_bytes and unicode_scalars, re
         mode: 'docqa',
         context_source: 'vector_store',
         scope: { pending: 0, searched: 3 },
-        rerank: true,
+        rerank: 'full',
         effort: 'medium',
         effort_source: 'auto',
         calls: { answer: 1, retry: 1, regen: 0, repair: 1, final: 1 },
-        actions: [{ type: 'focus_files', label: 'Focus cited files', reason: 'narrow_scope' }],
+        actions: [{ id: 'focus_files', label: 'Focus cited files', reason: 'narrow_scope' }],
         evidence_file_ids: ['file_a', 'file_b'],
       },
     },
@@ -1031,13 +1327,58 @@ test('citation mapper handles A😀éZ under utf8_bytes and unicode_scalars, re
     mode: 'docqa',
     context_source: 'vector_store',
     scope: { pending: 0, searched: 3 },
-    rerank: true,
+    rerank: 'full',
     effort: 'medium',
     effort_source: 'auto',
     calls: { answer: 1, retry: 1, regen: 0, repair: 1, final: 1 },
-    actions: [{ type: 'focus_files', label: 'Focus cited files', reason: 'narrow_scope' }],
+    actions: [{ id: 'focus_files', label: 'Focus cited files', reason: 'narrow_scope' }],
     evidence_file_ids: ['file_a', 'file_b'],
   });
+
+  // Minimal Rust producer payload (`rerank: "partial"`, `actions: [{ id: "deepen", label: "Aprofundar pesquisa" }]`)
+  const rustMinimal = extractAssistantsAnswerExtension({
+    x_alore: {
+      answer: {
+        rerank: 'partial',
+        calls: { answer: 1, retry: 0, regen: 0, repair: 0, final: 1 },
+        actions: [{ id: 'deepen', label: 'Aprofundar pesquisa' }],
+      },
+    },
+  });
+  assert.deepEqual(rustMinimal, {
+    rerank: 'partial',
+    calls: { answer: 1, retry: 0, regen: 0, repair: 0, final: 1 },
+    actions: [{ id: 'deepen', label: 'Aprofundar pesquisa' }],
+  });
+
+  // Reject legacy boolean rerank and action objects missing id/label
+  assert.throws(
+    () =>
+      extractAssistantsAnswerExtension({
+        x_alore: {
+          answer: {
+            rerank: true,
+            calls: { answer: 1, retry: 0, regen: 0, repair: 0, final: 1 },
+          },
+        },
+      }),
+    (err: unknown) =>
+      err instanceof AloreProtocolError && err.code === 'invalid_assistants_answer_rerank',
+  );
+  assert.throws(
+    () =>
+      extractAssistantsAnswerExtension({
+        x_alore: {
+          answer: {
+            rerank: 'skipped',
+            calls: { answer: 1, retry: 0, regen: 0, repair: 0, final: 1 },
+            actions: [{ type: 'deepen' }],
+          },
+        },
+      }),
+    (err: unknown) =>
+      err instanceof AloreProtocolError && err.code === 'invalid_assistants_answer_action',
+  );
 });
 
 // ---------------------------------------------------------------- EphemeralResponse vs StoredResponse & conversations.sources.list
