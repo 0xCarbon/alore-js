@@ -994,6 +994,110 @@ test('createGrant upload fails closed with missing_upload_token when POST /uploa
   assert.equal(requests[0]?.grant, 'one-use-create-grant');
 });
 
+test('stalled RangeUploadSource.slice() Promise aborts immediately and unwinds on detach, cancel, and AbortSignal', async () => {
+  const settleWithin = async <T>(promise: Promise<T>, label: string): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), 1000);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  let cancelPosts = 0;
+  const client = aloreClient(
+    {
+      baseURL: 'https://synthetic.invalid/ai/v1',
+      apiKey: 'sk-test',
+      minContract: '0.1.0-alpha.1',
+      maxRetries: 0,
+      fetch: async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        const method = init?.method ?? 'GET';
+        if (method === 'POST' && path === '/ai/v1/uploads') {
+          return Response.json({
+            id: 'up-stalled-range-1',
+            object: 'upload',
+            bytes: 1,
+            created_at: 1700000000,
+            expires_at: 1700003600,
+            filename: 'one-byte.bin',
+            purpose: 'assistants',
+            status: 'pending',
+            file: null,
+          });
+        }
+        if (method === 'POST' && path === '/ai/v1/uploads/up-stalled-range-1/cancel') {
+          cancelPosts += 1;
+          return Response.json({
+            id: 'up-stalled-range-1',
+            object: 'upload',
+            bytes: 1,
+            created_at: 1700000000,
+            expires_at: 1700003600,
+            filename: 'one-byte.bin',
+            purpose: 'assistants',
+            status: 'cancelled',
+            file: null,
+          });
+        }
+        return new Response('unexpected', { status: 500 });
+      },
+    },
+    { orgRef: 'org-1', subjectRef: 'user-1', dataClass: 'customer' },
+  );
+
+  const modes: Array<'detach' | 'cancel' | 'signal'> = ['detach', 'cancel', 'signal'];
+  for (const mode of modes) {
+    cancelPosts = 0;
+    let sliceInvoked = false;
+    const ac = new AbortController();
+    const handle = client.uploads.upload(
+      {
+        kind: 'range',
+        size: 1,
+        slice: () => {
+          sliceInvoked = true;
+          return new Promise<Uint8Array>(() => {
+            // Intentionally never settles.
+          });
+        },
+      },
+      {
+        filename: 'one-byte.bin',
+        mimeType: 'application/octet-stream',
+        partSizeBytes: 8,
+        signal: mode === 'signal' ? ac.signal : undefined,
+      },
+    );
+
+    await settleWithin(handle.uploadIdPromise, `uploadIdPromise (${mode})`);
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 15);
+    });
+    assert.equal(sliceInvoked, true, `expected RangeUploadSource.slice() to be pending (${mode})`);
+
+    if (mode === 'detach') {
+      handle.detach();
+    } else if (mode === 'cancel') {
+      await settleWithin(handle.cancel(), `handle.cancel() (${mode})`);
+    } else {
+      ac.abort(new DOMException('Caller aborted stalled range slice', 'AbortError'));
+    }
+
+    await assert.rejects(
+      () => settleWithin(handle.result, `handle.result (${mode})`),
+      (err: unknown) => err instanceof Error && err.name === 'AbortError',
+    );
+    assert.equal(cancelPosts, mode === 'cancel' ? 1 : 0);
+  }
+});
+
 // ---------------------------------------------------------------- Paginated vectorStores.search
 
 test('vectorStores.search paginates past page 1, preserves degraded/absent file_id, and rejects repeated cursors', async () => {

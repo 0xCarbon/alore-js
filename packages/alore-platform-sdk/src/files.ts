@@ -561,24 +561,83 @@ async function readChunkAbortable(
   }
 }
 
+async function awaitAbortable<T>(promiseOrValue: Promise<T> | T, signal: AbortSignal): Promise<T> {
+  const abortError = (): unknown => signal.reason ?? new DOMException('Aborted', 'AbortError');
+  if (signal.aborted) {
+    if (promiseOrValue instanceof Promise) {
+      promiseOrValue.catch(() => {});
+    }
+    throw abortError();
+  }
+  const promise = Promise.resolve(promiseOrValue);
+  // Prevent unhandled rejections if abort wins the race and the source settles later.
+  promise.catch(() => {});
+  let onAbort: (() => void) | undefined;
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      onAbort = () => {
+        reject(abortError());
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(resolve, reject);
+    });
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+}
+
+function isReadableStream(value: unknown): value is ReadableStream<Uint8Array> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !(value instanceof Uint8Array) &&
+    'getReader' in value &&
+    typeof value.getReader === 'function' &&
+    'cancel' in value &&
+    typeof value.cancel === 'function'
+  );
+}
+
 async function readSliceAsUint8Array(
   source: Blob | Uint8Array | RangeUploadSource,
   start: number,
   end: number,
   signal: AbortSignal,
 ): Promise<Uint8Array> {
+  if (signal.aborted) {
+    throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+  }
   if (source instanceof Uint8Array) {
     return source.subarray(start, end);
   }
   if (typeof Blob !== 'undefined' && source instanceof Blob) {
-    return new Uint8Array(await source.slice(start, end).arrayBuffer());
+    return new Uint8Array(await awaitAbortable(source.slice(start, end).arrayBuffer(), signal));
   }
-  const chunk = await source.slice(start, end);
+  const sliceResult = source.slice(start, end);
+  // If an async range reader resolves with a stream after abort already won, cancel it best-effort.
+  if (sliceResult instanceof Promise) {
+    sliceResult
+      .then((late) => {
+        if (signal.aborted && isReadableStream(late)) {
+          late.cancel(signal.reason ?? new DOMException('Aborted', 'AbortError')).catch(() => {});
+        }
+      })
+      .catch(() => {});
+  }
+  const chunk = await awaitAbortable(sliceResult, signal);
+  if (signal.aborted) {
+    if (isReadableStream(chunk)) {
+      chunk.cancel(signal.reason ?? new DOMException('Aborted', 'AbortError')).catch(() => {});
+    }
+    throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+  }
   if (chunk instanceof Uint8Array) {
     return chunk;
   }
   if (!('getReader' in chunk)) {
-    return new Uint8Array(await chunk.arrayBuffer());
+    return new Uint8Array(await awaitAbortable(chunk.arrayBuffer(), signal));
   }
   // ReadableStream<Uint8Array> returned by range reader
   const reader = chunk.getReader();
