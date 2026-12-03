@@ -1498,16 +1498,19 @@ export function hydratePersistedAuthState(storage: StorageReader & Partial<Stora
   return sessionState(context.sessionUser, rpDomain && { rpDomain });
 }
 
-let resolvedState: any;
-// @ts-ignore
-if (typeof window !== 'undefined') {
+function readCurrentPersistedState(): any {
+  if (typeof window === 'undefined') return undefined;
   try {
-    resolvedState = hydratePersistedAuthState(localStorage);
+    return hydratePersistedAuthState(localStorage);
   } catch {
     // localStorage itself can throw (blocked site data): start fresh
-    resolvedState = undefined;
+    return undefined;
   }
 }
+
+// Eagerly migrate or drop any legacy snapshot on import, without caching the
+// resolved session across actor lifetimes.
+readCurrentPersistedState();
 
 /**
  * Keeps localStorage in step with the machine: a signed-in state stores the
@@ -1537,13 +1540,22 @@ export const authService = (services: {}, context: AuthMachineContext) => {
   // cryptographically bound to rpDomain, so if it changed a kept session could no
   // longer complete any WebAuthn flow and the machine starts fresh. The comparison
   // is strict, as before: a stored session with no rpDomain does not match an
-  // incoming config that has one.
-  const persistedRpDomain = resolvedState?.context?.authProviderConfigs?.rpDomain;
+  // incoming config that has one. On a mismatch, drop the stored record as well
+  // so direct storage readers agree with the inactive actor.
+  const persistedState = readCurrentPersistedState();
+  const persistedRpDomain = persistedState?.context?.authProviderConfigs?.rpDomain;
   const incomingRpDomain = mergedContext.authProviderConfigs?.rpDomain;
   const rpDomainChanged = persistedRpDomain !== incomingRpDomain;
+  if (persistedState && rpDomainChanged && typeof window !== 'undefined') {
+    try {
+      removeSessionRecord(localStorage);
+    } catch {
+      // localStorage itself can throw (blocked site data): nothing to clean up
+    }
+  }
   const startArg =
-    resolvedState && !rpDomainChanged
-      ? sessionState(resolvedState.context.sessionUser, mergedContext.authProviderConfigs)
+    persistedState && !rpDomainChanged
+      ? sessionState(persistedState.context.sessionUser, mergedContext.authProviderConfigs)
       : undefined;
 
   return interpret(

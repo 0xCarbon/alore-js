@@ -661,42 +661,124 @@ describe('persisted session record (alore-js-01)', () => {
     });
   });
 
-  it('keeps the session across a config change, but not across an rpDomain change', async () => {
+  it('keeps the session across a config change, but clears actor and storage on rpDomain change', async () => {
     const record = { v: 2, rpDomain: 'joori.ai', context: { sessionUser } };
 
-    stubBrowser(JSON.stringify(record));
+    let store = stubBrowser(JSON.stringify(record));
     let mod = await loadAuthModule();
     const kept = mod.authService(services, {
       authProviderConfigs: { ...configs, enablePasskeys: true },
     } as never);
     expect(kept.state.matches('active.login.successfulLogin')).toBe(true);
     expect(kept.state.context.authProviderConfigs?.enablePasskeys).toBe(true);
+    expect(store.has('authState')).toBe(true);
     kept.stop();
 
-    stubBrowser(JSON.stringify(record));
+    store = stubBrowser(JSON.stringify(record));
     mod = await loadAuthModule();
     const fresh = mod.authService(services, {
       authProviderConfigs: { ...configs, rpDomain: 'other.example' },
     } as never);
     expect(fresh.state.matches('inactive')).toBe(true);
+    expect(fresh.state.context.sessionUser).toBeUndefined();
+    expect(store.has('authState')).toBe(false);
     fresh.stop();
   });
 
-  it('starts fresh when the stored session has no rpDomain and the config has one', async () => {
+  it('starts fresh and clears storage when the stored session has no rpDomain and the config has one', async () => {
     // The old rule was strict inequality of rpDomain, undefined included.
-    stubBrowser(JSON.stringify({ v: 2, context: { sessionUser } }));
+    let store = stubBrowser(JSON.stringify({ v: 2, context: { sessionUser } }));
     let mod = await loadAuthModule();
     const fresh = mod.authService(services, { authProviderConfigs: configs } as never);
     expect(fresh.state.matches('inactive')).toBe(true);
+    expect(fresh.state.context.sessionUser).toBeUndefined();
+    expect(store.has('authState')).toBe(false);
     fresh.stop();
 
     // Neither side has an rpDomain: kept.
-    stubBrowser(JSON.stringify({ v: 2, context: { sessionUser } }));
+    store = stubBrowser(JSON.stringify({ v: 2, context: { sessionUser } }));
     mod = await loadAuthModule();
     const kept = mod.authService(services, {
       authProviderConfigs: { enablePasswords: true, enablePasskeys: false },
     } as never);
     expect(kept.state.matches('active.login.successfulLogin')).toBe(true);
+    expect(store.has('authState')).toBe(true);
     kept.stop();
+  });
+
+  it('reads current storage per actor across sign-in, token rotation, logout, and remount in one module', async () => {
+    // Module imported while signed out: a remount after sign-in and rotation sees the live session.
+    const store = stubBrowser();
+    const { authService } = await loadAuthModule();
+
+    const first = authService(services, { authProviderConfigs: configs } as never);
+    expect(first.state.matches('inactive')).toBe(true);
+    await signInWithPassword(first as never);
+    expect(first.state.matches('active.login.successfulLogin')).toBe(true);
+
+    // Remount after sign-in without resetting modules: restores the signed-in user.
+    first.stop();
+    const afterSignIn = authService(services, {
+      authProviderConfigs: { ...configs, enablePasskeys: true },
+    } as never);
+    expect(afterSignIn.state.matches('active.login.successfulLogin')).toBe(true);
+    expect(afterSignIn.state.context.sessionUser?.accessToken).toBe('access-token');
+
+    // Rotate token, then remount in the same module: restores the rotated token.
+    afterSignIn.send({ type: 'REFRESH_ACCESS_TOKEN', newAccessToken: 'rotated-access' } as never);
+    afterSignIn.stop();
+    const afterRotation = authService(services, { authProviderConfigs: configs } as never);
+    expect(afterRotation.state.matches('active.login.successfulLogin')).toBe(true);
+    expect(afterRotation.state.context.sessionUser?.accessToken).toBe('rotated-access');
+
+    // Log out, then remount in the same module: does not resurrect the prior session.
+    afterRotation.send({ type: 'RESET' } as never);
+    expect(store.has('authState')).toBe(false);
+    afterRotation.stop();
+    const afterLogout = authService(services, { authProviderConfigs: configs } as never);
+    expect(afterLogout.state.matches('inactive')).toBe(true);
+    expect(afterLogout.state.context.sessionUser).toBeUndefined();
+    expect(store.has('authState')).toBe(false);
+    afterLogout.stop();
+  });
+
+  it('does not resurrect an import-time session after logout or rpDomain mismatch on remount', async () => {
+    // Module imported while already signed in.
+    const store = stubBrowser(
+      JSON.stringify({ v: 2, rpDomain: 'joori.ai', context: { sessionUser } }),
+    );
+    const { authService } = await loadAuthModule();
+
+    const initial = authService(services, { authProviderConfigs: configs } as never);
+    expect(initial.state.matches('active.login.successfulLogin')).toBe(true);
+
+    // Log out and remount without reloading the module: import-time session must not return.
+    initial.send({ type: 'RESET' } as never);
+    expect(store.has('authState')).toBe(false);
+    initial.stop();
+
+    const remounted = authService(services, { authProviderConfigs: configs } as never);
+    expect(remounted.state.matches('inactive')).toBe(true);
+    expect(remounted.state.context.sessionUser).toBeUndefined();
+    expect(store.has('authState')).toBe(false);
+
+    // Sign in again, then remount with a different rpDomain: both actor and storage clear.
+    await signInWithPassword(remounted as never);
+    expect(store.has('authState')).toBe(true);
+    remounted.stop();
+
+    const mismatched = authService(services, {
+      authProviderConfigs: { ...configs, rpDomain: 'other.example' },
+    } as never);
+    expect(mismatched.state.matches('inactive')).toBe(true);
+    expect(mismatched.state.context.sessionUser).toBeUndefined();
+    expect(store.has('authState')).toBe(false);
+    mismatched.stop();
+
+    // Subsequent remount back on the original rpDomain still sees no session.
+    const backOnOriginal = authService(services, { authProviderConfigs: configs } as never);
+    expect(backOnOriginal.state.matches('inactive')).toBe(true);
+    expect(backOnOriginal.state.context.sessionUser).toBeUndefined();
+    backOnOriginal.stop();
   });
 });
