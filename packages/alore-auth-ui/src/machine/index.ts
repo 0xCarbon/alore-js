@@ -3,9 +3,8 @@
 import { assign, createMachine, interpret, send, State } from 'xstate';
 
 import {
-  AUTH_STATE_STORAGE_KEY,
   buildSessionRecord,
-  parsePersistedSession,
+  migratePersistedAuthSession,
   PersistedSessionUser,
   removeSessionRecord,
   StorageReader,
@@ -1483,18 +1482,9 @@ function sessionState(sessionUser: PersistedSessionUser, authProviderConfigs?: u
  * minimal record before it is used. The session survives the migration.
  */
 export function hydratePersistedAuthState(storage: StorageReader & Partial<StorageWriter>): any {
-  const stored = storage.getItem(AUTH_STATE_STORAGE_KEY);
-  if (!stored) return undefined;
-  const parsed = parsePersistedSession(stored);
-  if (!parsed) {
-    removeSessionRecord(storage);
-    return undefined;
-  }
-  if (parsed.needsRewrite) {
-    if (storage.setItem) writeSessionRecord(storage as StorageWriter, parsed.record);
-    else removeSessionRecord(storage);
-  }
-  const { rpDomain, context } = parsed.record;
+  const record = migratePersistedAuthSession(storage);
+  if (!record) return undefined;
+  const { rpDomain, context } = record;
   return sessionState(context.sessionUser, rpDomain && { rpDomain });
 }
 

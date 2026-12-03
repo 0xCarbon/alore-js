@@ -159,3 +159,30 @@ export function removeSessionRecord(storage: Pick<Storage, 'removeItem'>): void 
     // storage unavailable: nothing to clean up
   }
 }
+
+/**
+ * Eagerly migrates a legacy `authState` entry in `storage` to the minimal v2
+ * session record, or removes it when it holds no usable session. Safe to call
+ * on startup before the auth UI is mounted.
+ */
+export function migratePersistedAuthSession(
+  storage: StorageReader & Partial<StorageWriter>,
+): PersistedAuthSession | undefined {
+  let stored: string | null;
+  try {
+    stored = storage.getItem(AUTH_STATE_STORAGE_KEY);
+  } catch {
+    return undefined;
+  }
+  if (!stored) return undefined;
+  const parsed = parsePersistedSession(stored);
+  if (!parsed) {
+    removeSessionRecord(storage);
+    return undefined;
+  }
+  if (parsed.needsRewrite) {
+    if (storage.setItem) writeSessionRecord(storage as StorageWriter, parsed.record);
+    else removeSessionRecord(storage);
+  }
+  return parsed.record;
+}

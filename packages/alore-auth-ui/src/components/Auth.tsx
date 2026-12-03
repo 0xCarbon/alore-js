@@ -85,6 +85,68 @@ export interface AuthProps {
   logoContainerClassName?: string;
 }
 
+function isSignedInState(state: { matches: (_value: string) => boolean }): boolean {
+  return (
+    state.matches('active.login.successfulLogin') || state.matches('active.register.userCreated')
+  );
+}
+
+type AuthMachineHandle = {
+  state: {
+    matches: (_value: string) => boolean;
+    context: { forgotPasswordSession?: unknown };
+  };
+  send: (_event: any) => unknown;
+};
+
+/**
+ * Initializes the auth machine when `<Auth>` mounts. Preserves an existing
+ * signed-in session (for example when `<Auth>` is mounted unconditionally across
+ * reloads) instead of sending `RESET`, while still handling password-reset links
+ * and initializing signed-out actors to the login screen.
+ */
+export function initializeAuthOnMount(service: AuthMachineHandle, search = ''): () => void {
+  const params = new URLSearchParams(search);
+  const salt = params.get('salt');
+  const token = params.get('token');
+
+  if (salt && token) {
+    service.send([
+      'INITIALIZE',
+      'FORGOT_PASSWORD',
+      {
+        type: 'RESET_PASSWORD',
+        payload: { salt, token },
+      },
+    ]);
+    return () => {};
+  }
+
+  if (isSignedInState(service.state)) {
+    service.send(['CLEAR_ERROR']);
+  } else {
+    service.send(['CLEAR_ERROR', 'RESET', 'INITIALIZE']);
+  }
+
+  return () => {
+    service.send(['CLEAR_ERROR']);
+  };
+}
+
+/**
+ * Re-initializes a signed-out auth machine when `authProviderConfigs` changes,
+ * without dropping an active signed-in session or an in-progress password reset.
+ */
+export function syncAuthOnConfigChange(service: AuthMachineHandle, search = ''): void {
+  const params = new URLSearchParams(search);
+  if (params.get('salt') && params.get('token')) {
+    return;
+  }
+  if (!service.state.context.forgotPasswordSession && !isSignedInState(service.state)) {
+    service.send(['CLEAR_ERROR', 'RESET', 'INITIALIZE']);
+  }
+}
+
 const Auth = ({
   googleId,
   styles,
@@ -179,45 +241,13 @@ const Auth = ({
 
   useEffect(() => {
     setIsClient(true);
-
-    // Check for password reset URL parameters
-    if (typeof window !== 'undefined') {
-      const params = new URLSearchParams(window.location.search);
-      const salt = params.get('salt');
-      const token = params.get('token');
-
-      if (salt && token) {
-        sendAuth([
-          'INITIALIZE',
-          'FORGOT_PASSWORD',
-          {
-            type: 'RESET_PASSWORD',
-            payload: { salt, token },
-          },
-        ]);
-        return;
-      }
-    }
-
-    sendAuth(['CLEAR_ERROR', 'RESET', 'INITIALIZE']);
-
-    return () => {
-      sendAuth(['CLEAR_ERROR']);
-    };
+    const search = typeof window !== 'undefined' ? window.location.search : '';
+    return initializeAuthOnMount(authServiceInstance, search);
   }, []);
 
   useEffect(() => {
-    // Don't reset if we're in the middle of a password reset flow.
-    // Check URL params directly to avoid stale-closure reads of forgotPasswordSession.
-    if (typeof window !== 'undefined') {
-      const params = new URLSearchParams(window.location.search);
-      if (params.get('salt') && params.get('token')) {
-        return;
-      }
-    }
-    if (!forgotPasswordSession) {
-      sendAuth(['CLEAR_ERROR', 'RESET', 'INITIALIZE']);
-    }
+    const search = typeof window !== 'undefined' ? window.location.search : '';
+    syncAuthOnConfigChange(authServiceInstance, search);
   }, [authProviderConfigs]);
 
   useEffect(() => {

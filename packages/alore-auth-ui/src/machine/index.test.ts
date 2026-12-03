@@ -568,7 +568,7 @@ describe('persisted session record (alore-js-01)', () => {
     service.stop();
   });
 
-  it('drops a stored session when the login screen mounts (CLEAR_ERROR, RESET, INITIALIZE)', async () => {
+  it('drops a stored session on explicit RESET + INITIALIZE back to login.idle', async () => {
     const store = stubBrowser();
     const { authService } = await loadAuthModule();
     const service = authService(services, { authProviderConfigs: configs } as never);
@@ -576,7 +576,7 @@ describe('persisted session record (alore-js-01)', () => {
     expect(service.state.matches('active.login.successfulLogin')).toBe(true);
     expect(store.has('authState')).toBe(true);
 
-    // What <Auth> sends on mount and when authProviderConfigs changes.
+    // Explicit reset back to the login screen clears the stored session.
     service.send(['CLEAR_ERROR', 'RESET', 'INITIALIZE'] as never);
     expect(service.state.matches('active.login.idle')).toBe(true);
     // RESET does not clear the context, but the stored session is gone.
