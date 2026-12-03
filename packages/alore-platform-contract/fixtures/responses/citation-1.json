@@ -1,0 +1,15 @@
+{
+  "schema": "citation-extension.schema.json",
+  "valid": true,
+  "instance": {
+    "offset_unit": "utf8_bytes",
+    "start_index": 0,
+    "end_index": 5,
+    "pages": [1, 2],
+    "file_id": "file_1",
+    "vector_store_id": "vs_1",
+    "occurrence_id": "occ_1",
+    "layout_id": "layout_1",
+    "verification_status": "verified"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "schema": "file-readiness.schema.json",
+  "valid": true,
+  "instance": {
+    "status": "failed",
+    "capabilities": {
+      "text": false,
+      "pages": false,
+      "search": false,
+      "transcript": false
+    },
+    "error_code": "unsupported_media_type",
+    "membership": {
+      "vector_store_id": "vs_1",
+      "status": "failed",
+      "generation": 1
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "schema": "webhook-envelope.schema.json",
+  "valid": true,
+  "instance": {
+    "id": "evt_vector_store-file-completed",
+    "type": "vector_store.file.completed",
+    "time": "2026-01-01T12:00:00.000Z",
+    "client": "joori",
+    "org_ref": "org_1",
+    "subject": {
+      "kind": "vector_store_file",
+      "id": "vs_1:file_1"
+    },
+    "seq": 1,
+    "data": {
+      "vector_store_id": "vs_1",
+      "file_id": "file_1",
+      "status": "completed"
+    }
+  }
+}

@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AloreFileReadiness",
+  "description": "Negotiated readiness projection for a file (distinct from legacy status-only x_alore and omitting private blob roots and deprecated sha256).",
+  "type": "object",
+  "required": ["status", "capabilities"],
+  "additionalProperties": false,
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": [
+        "uploading",
+        "received",
+        "extracting",
+        "text_ready",
+        "indexing",
+        "ready",
+        "failed",
+        "deleted",
+        "unknown"
+      ]
+    },
+    "capabilities": {
+      "type": "object",
+      "required": ["text", "pages", "search", "transcript"],
+      "additionalProperties": false,
+      "properties": {
+        "text": { "type": "boolean" },
+        "pages": { "type": "boolean" },
+        "search": { "type": "boolean" },
+        "transcript": { "type": "boolean" }
+      }
+    },
+    "page_count": { "type": "integer", "minimum": 0 },
+    "error_code": {
+      "type": "string",
+      "enum": ["unsupported_media_type", "payload_too_large", "unreadable"]
+    },
+    "revision": { "type": "integer", "minimum": 0 },
+    "membership": {
+      "type": "object",
+      "required": ["vector_store_id", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "vector_store_id": { "type": "string", "minLength": 1 },
+        "status": {
+          "type": "string",
+          "enum": ["indexing", "completed", "failed", "not_attached"]
+        },
+        "generation": { "type": "integer", "minimum": 0 },
+        "indexed_pages": { "type": "integer", "minimum": 0 },
+        "total_pages": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

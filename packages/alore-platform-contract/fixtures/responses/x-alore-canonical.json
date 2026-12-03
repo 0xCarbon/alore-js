@@ -1,0 +1,36 @@
+{
+  "schema": "response-x-alore.schema.json",
+  "valid": true,
+  "instance": {
+    "include": [
+      "file_search_call.results",
+      "x_alore.receipt",
+      "x_alore.timing",
+      "x_alore.grounding_events"
+    ],
+    "x_alore": {
+      "sources": [
+        {
+          "vector_store_id": "vs_1",
+          "source_id": "src_1",
+          "file_id": "file_1",
+          "label": "Petition",
+          "filters": { "type": "eq", "key": "kind", "value": "brief" },
+          "max_num_results": 8
+        }
+      ],
+      "focus_file_ids": ["file_1"],
+      "context": {
+        "whole_scope": "auto",
+        "prewarm": false,
+        "images": "edges_and_salient",
+        "image_budget": 4
+      },
+      "readiness": "wait_semantic",
+      "max_wait_ms": 5000,
+      "require_retrieval": "first_step",
+      "history": "read_only",
+      "base_item_id": "item_1"
+    }
+  }
+}

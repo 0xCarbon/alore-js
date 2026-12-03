@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AloreCitationExtension",
+  "description": "Responses file_citation.x_alore payload carrying explicit offset_unit and 1-based pages[].",
+  "type": "object",
+  "required": ["offset_unit", "start_index", "end_index", "pages", "file_id"],
+  "additionalProperties": false,
+  "properties": {
+    "offset_unit": {
+      "description": "Coordinate space for start_index and end_index (half-open [start_index, end_index)).",
+      "type": "string",
+      "enum": ["utf8_bytes", "unicode_scalars"]
+    },
+    "start_index": { "type": "integer", "minimum": 0 },
+    "end_index": { "type": "integer", "minimum": 0 },
+    "pages": {
+      "description": "One-based page numbers for cited evidence (distinct from 0-based GET /files/{id}/pages page_index).",
+      "type": "array",
+      "items": { "type": "integer", "minimum": 1 }
+    },
+    "file_id": { "type": "string", "minLength": 1 },
+    "vector_store_id": { "type": "string", "minLength": 1 },
+    "occurrence_id": { "type": "string", "minLength": 1 },
+    "layout_id": { "type": "string", "minLength": 1 },
+    "verification_status": {
+      "type": "string",
+      "enum": ["verified", "unverified", "failed", "repaired"]
+    }
+  }
+}

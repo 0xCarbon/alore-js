@@ -1,0 +1,78 @@
+name: Platform SDK CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  platform-sdk:
+    name: Build, typecheck, test, and verify packed tarballs & browser separation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 8.15.9
+
+      - name: Use Node.js 20.x
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20.x
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm -F @alore/platform-sdk run build
+
+      - name: Typecheck
+        run: pnpm -F @alore/platform-sdk run typecheck
+
+      - name: Test
+        run: pnpm -F @alore/platform-sdk run test
+
+      - name: Verify packed tarballs and subpath exports in isolated consumer
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          (cd packages/alore-platform-contract && pnpm pack --pack-destination "$tmp_dir")
+          (cd packages/alore-platform-sdk && pnpm pack --pack-destination "$tmp_dir")
+          contract_tgz="$(ls "$tmp_dir"/alore-platform-contract-*.tgz)"
+          sdk_tgz="$(ls "$tmp_dir"/alore-platform-sdk-*.tgz)"
+          consumer="$tmp_dir/consumer"
+          mkdir -p "$consumer"
+          cat > "$consumer/package.json" <<'EOF'
+          {
+            "name": "alore-sdk-pack-smoke",
+            "private": true,
+            "type": "module",
+            "dependencies": {
+              "openai": "4.93.0"
+            }
+          }
+          EOF
+          npm --prefix "$consumer" install --no-audit --no-fund "$contract_tgz" "$sdk_tgz"
+          (cd "$consumer" && node --input-type=module -e "
+            import assert from 'node:assert/strict';
+            import * as root from '@alore/platform-sdk';
+            import * as browser from '@alore/platform-sdk/browser';
+            import * as webhooks from '@alore/platform-sdk/webhooks';
+            import * as worker from '@alore/platform-sdk/worker';
+            assert.equal(typeof root.aloreClient, 'function');
+            assert.equal(typeof browser.aloreBrowserClient, 'function');
+            assert.equal('aloreClient' in browser, false);
+            assert.equal('verifyWebhook' in browser, false);
+            assert.equal(typeof webhooks.verifyWebhook, 'function');
+            assert.equal(typeof worker.createBlake3WorkerClient, 'function');
+            console.log('packed-tarball subpath verification: ok');
+          ")

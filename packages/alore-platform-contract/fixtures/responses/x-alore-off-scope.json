@@ -1,0 +1,15 @@
+{
+  "schema": "response-x-alore.schema.json",
+  "valid": true,
+  "instance": {
+    "include": ["x_alore.receipt"],
+    "x_alore": {
+      "context": {
+        "whole_scope": "off",
+        "prewarm": true,
+        "images": "none"
+      },
+      "readiness": "answer_now"
+    }
+  }
+}
