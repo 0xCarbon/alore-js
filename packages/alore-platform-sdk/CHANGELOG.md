@@ -1,5 +1,11 @@
 # @alore/platform-sdk
 
+## 0.1.0-alpha.2
+
+### Minor Changes
+
+- 70afc61: additive: align platform contract and SDK with Alore 1ed21f66 routes, canonical webhook events, RFC 9457 file/upload/response schemas, pure OpenAI composition, resumable uploads, raw SSE turn streaming, and browser/webhooks/worker subpaths.
+
 ## 0.1.0-alpha.1
 
 ### Minor Changes
