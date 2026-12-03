@@ -41,6 +41,13 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({
     [machineServices],
   );
 
+  useEffect(
+    () => () => {
+      authServiceInstance?.stop();
+    },
+    [authServiceInstance],
+  );
+
   return authServiceInstance !== null ? (
     <AuthContext.Provider value={authServiceInstance}>{children}</AuthContext.Provider>
   ) : null;
