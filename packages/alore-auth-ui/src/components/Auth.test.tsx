@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { migratePersistedAuthSession } from '../index';
 import { authService } from '../machine';
 import Auth, { initializeAuthOnMount, syncAuthOnConfigChange } from './Auth';
-import { AuthContext } from './AuthProvider';
+import { AuthContext, AuthProvider } from './AuthProvider';
 
 describe('Auth component session lifecycle', () => {
   const sessionUser = {
@@ -56,7 +56,19 @@ describe('Auth component session lifecycle', () => {
     const service = authService({}, { authProviderConfigs: baseConfigs } as never);
     expect(service.state.matches('active.login.successfulLogin')).toBe(true);
 
-    // Public <Auth> renders cleanly when mounted unconditionally (as in example/AuthComponent).
+    // Public <AuthProvider> + <Auth> render cleanly when mounted unconditionally.
+    expect(() =>
+      renderToStaticMarkup(
+        <AuthProvider
+          clientId="test-client"
+          aloreBaseUrl="https://api.bealore.com"
+          config={baseConfigs}
+        >
+          <Auth />
+        </AuthProvider>,
+      ),
+    ).not.toThrow();
+
     expect(() =>
       renderToStaticMarkup(
         <AuthContext.Provider value={service}>
@@ -66,19 +78,19 @@ describe('Auth component session lifecycle', () => {
     ).not.toThrow();
 
     // Routine mount + initial authProviderConfigs effect must not drop the session.
-    const cleanup = initializeAuthOnMount(service as never);
+    initializeAuthOnMount(service as never);
     syncAuthOnConfigChange(service as never);
 
     expect(service.state.matches('active.login.successfulLogin')).toBe(true);
     expect(service.state.context.sessionUser).toEqual(sessionUser);
     expect(store.get('authState')).toBe(JSON.stringify(record));
 
-    // Same-domain config update (AuthProvider rebuilds actor with new config, Auth syncs).
-    cleanup();
-    service.stop();
+    // Same-domain config update: AuthProvider replaces and stops the old actor while
+    // the same <Auth> child stays mounted, then tokens rotate on the replacement actor.
     const updatedService = authService({}, {
       authProviderConfigs: { ...baseConfigs, enablePasskeys: true },
     } as never);
+    service.stop();
     syncAuthOnConfigChange(updatedService as never);
 
     expect(updatedService.state.matches('active.login.successfulLogin')).toBe(true);
@@ -86,11 +98,49 @@ describe('Auth component session lifecycle', () => {
     expect(updatedService.state.context.sessionUser).toEqual(sessionUser);
     expect(store.get('authState')).toBe(JSON.stringify(record));
 
+    // Token rotation on the replacement actor updates storage; a retired actor cannot
+    // overwrite or delete it, and ordinary unmount targeting the active actor preserves it.
+    updatedService.send({
+      type: 'REFRESH_ACCESS_TOKEN',
+      newAccessToken: 'rotated-access',
+    } as never);
+    service.send('CLEAR_ERROR' as never);
+    updatedService.send('CLEAR_ERROR' as never);
+    expect(JSON.parse(store.get('authState') as string).context.sessionUser.accessToken).toBe(
+      'rotated-access',
+    );
+
     // Explicit sign-out (RESET) still clears the persisted session.
     updatedService.send({ type: 'RESET' } as never);
     expect(updatedService.state.matches('inactive')).toBe(true);
     expect(store.has('authState')).toBe(false);
     updatedService.stop();
+  });
+
+  it('prevents a retired signed-out actor from clearing a newer session after config replacement', () => {
+    const store = stubBrowser();
+
+    // Actor 1 starts signed out and mounts <Auth> (active.login.idle).
+    const first = authService({}, { authProviderConfigs: baseConfigs } as never);
+    initializeAuthOnMount(first as never);
+    expect(first.state.matches('active.login.idle')).toBe(true);
+
+    // A session is persisted and AuthProvider replaces actor 1 with actor 2 (stopping actor 1).
+    const record = { v: 2, rpDomain: 'joori.ai', context: { sessionUser } };
+    store.set('authState', JSON.stringify(record));
+    const replacement = authService({}, {
+      authProviderConfigs: { ...baseConfigs, enablePasskeys: true },
+    } as never);
+    first.stop();
+    syncAuthOnConfigChange(replacement as never);
+
+    expect(replacement.state.matches('active.login.successfulLogin')).toBe(true);
+
+    // Displaced actor 1 receiving CLEAR_ERROR is a no-op; unmount cleanup on replacement keeps storage.
+    first.send('CLEAR_ERROR' as never);
+    replacement.send('CLEAR_ERROR' as never);
+    expect(store.get('authState')).toBe(JSON.stringify(record));
+    replacement.stop();
   });
 
   it('initializes signed-out Auth mounts to login.idle and clears storage on rpDomain change', () => {

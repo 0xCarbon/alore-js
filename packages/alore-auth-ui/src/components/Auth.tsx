@@ -105,7 +105,7 @@ type AuthMachineHandle = {
  * reloads) instead of sending `RESET`, while still handling password-reset links
  * and initializing signed-out actors to the login screen.
  */
-export function initializeAuthOnMount(service: AuthMachineHandle, search = ''): () => void {
+export function initializeAuthOnMount(service: AuthMachineHandle, search = ''): void {
   const params = new URLSearchParams(search);
   const salt = params.get('salt');
   const token = params.get('token');
@@ -119,18 +119,14 @@ export function initializeAuthOnMount(service: AuthMachineHandle, search = ''): 
         payload: { salt, token },
       },
     ]);
-    return () => {};
+    return;
   }
 
   if (isSignedInState(service.state)) {
-    service.send(['CLEAR_ERROR']);
+    service.send('CLEAR_ERROR');
   } else {
     service.send(['CLEAR_ERROR', 'RESET', 'INITIALIZE']);
   }
-
-  return () => {
-    service.send(['CLEAR_ERROR']);
-  };
 }
 
 /**
@@ -173,6 +169,8 @@ const Auth = ({
   logoContainerClassName,
 }: AuthProps) => {
   const authServiceInstance = useAuthServiceInstance();
+  const authServiceRef = React.useRef(authServiceInstance);
+  authServiceRef.current = authServiceInstance;
   const [authState, sendAuth] = useActor(authServiceInstance);
   const { sessionUser, authProviderConfigs, socialProviderRegisterUser, forgotPasswordSession } =
     authState.context;
@@ -242,7 +240,11 @@ const Auth = ({
   useEffect(() => {
     setIsClient(true);
     const search = typeof window !== 'undefined' ? window.location.search : '';
-    return initializeAuthOnMount(authServiceInstance, search);
+    initializeAuthOnMount(authServiceRef.current, search);
+
+    return () => {
+      authServiceRef.current.send('CLEAR_ERROR');
+    };
   }, []);
 
   useEffect(() => {
