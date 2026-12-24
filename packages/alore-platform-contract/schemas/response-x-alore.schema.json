@@ -58,7 +58,7 @@
         },
         "max_wait_ms": { "type": "integer", "minimum": 0 },
         "require_retrieval": {
-          "enum": [true, false, "first_step"]
+          "anyOf": [{ "type": "boolean" }, { "type": "string", "enum": ["first_step"] }]
         },
         "verification": {
           "anyOf": [{ "type": "string", "enum": ["off", "shadow", "inline"] }, { "type": "object" }]
