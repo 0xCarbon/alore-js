@@ -65,6 +65,7 @@ import {
   type JobType,
   type OcrRequest,
   type OcrResponse,
+  type PersistedResponse,
   type ReadOnlyResponseRequest,
   type ReadOnlyStreamRequest,
   type ResumableUploadHandle,
@@ -565,7 +566,7 @@ export function aloreClient(cfg: AloreClientConfig, tenancy: TenancyContext): Al
         response: StoredResponse | StoredResponseId,
         persistOpts?: { allowAdvanced?: boolean },
         reqOpts?: AloreWriteOptions,
-      ): Promise<void> {
+      ): Promise<PersistedResponse> {
         let responseId: string;
         if (typeof response === 'string') {
           if (response.trim().length === 0) {
@@ -595,15 +596,10 @@ export function aloreClient(cfg: AloreClientConfig, tenancy: TenancyContext): Al
             ...(opts.allowAdvanced !== undefined ? { allow_advanced: opts.allowAdvanced } : {}),
           },
         };
-        await transport.requestVoid(`/conversations/${encodeURIComponent(convId)}/items`, {
-          method: 'POST',
-          body,
-          ...reqOpts,
-          requireFeatures: mergeRequiredFeatures(
-            ['conversations.persist@1'],
-            reqOpts?.requireFeatures,
-          ),
-        });
+        return transport.requestJson<PersistedResponse>(
+          `/conversations/${encodeURIComponent(convId)}/persist`,
+          { method: 'POST', body, ...reqOpts },
+        );
       },
     },
 

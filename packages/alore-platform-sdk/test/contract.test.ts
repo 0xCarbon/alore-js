@@ -407,8 +407,8 @@ test('extension helpers route through OpenAI generic post/get/delete with tenanc
         },
       };
     }
-    if (req.method === 'POST' && req.path === '/ai/v1/conversations/conv-1/items') {
-      return { status: 204 };
+    if (req.method === 'POST' && req.path === '/ai/v1/conversations/conv-1/persist') {
+      return { status: 200, body: { response_id: 'resp-1', persisted: true } };
     }
     if (req.method === 'POST' && req.path === '/ai/v1/responses') {
       return { status: 200, body: { id: 'resp-1', object: 'response', output_text: 'ok' } };

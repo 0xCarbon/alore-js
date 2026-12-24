@@ -1502,8 +1502,8 @@ test('EphemeralResponse vs StoredResponse compile-time & runtime guards, readOnl
         if (path === '/ai/v1/conversations/conv-bad/vector_stores') {
           return Response.json({ unexpected_shape: true });
         }
-        if (path === '/ai/v1/conversations/conv-1/items') {
-          return new Response(null, { status: 204 });
+        if (path === '/ai/v1/conversations/conv-1/persist') {
+          return Response.json({ response_id: 'resp-1', persisted: true });
         }
         return new Response('missing', { status: 404 });
       },
@@ -1528,7 +1528,7 @@ test('EphemeralResponse vs StoredResponse compile-time & runtime guards, readOnl
 
   // Valid persist with StoredResponse and StoredResponse.id
   await client.conversations.persist('conv-1', stored);
-  await client.conversations.persist('conv-1', stored.id);
+  assert.equal((await client.conversations.persist('conv-1', stored.id)).persisted, true);
 
   // Compile-time checks: EphemeralResponse, EphemeralResponse.id, and stream: true on readOnly MUST be type errors
   if (false as boolean) {
@@ -2000,4 +2000,107 @@ test('resumable upload enforces live AIMD concurrency throttle on 429, reopens s
     AloreConflictError,
   );
   assert.equal(conflictAttempts, 1);
+});
+
+test('a turn whose connection drops is interrupted, and reconnect() follows it to the end', async () => {
+  const frame = (seq: number, payload: Record<string, unknown>) =>
+    `id: ${seq}\ndata: ${JSON.stringify({ ...payload, sequence_number: seq })}\n\n`;
+  const delta = (seq: number, text: string) =>
+    frame(seq, {
+      type: 'response.output_text.delta',
+      output_index: 0,
+      content_index: 0,
+      delta: text,
+    });
+  const running = { id: 'resp_1', status: 'in_progress', output: [] };
+  const encoder = new TextEncoder();
+  const requests: string[] = [];
+  let reads = 0;
+  const client = aloreClient(
+    {
+      baseURL: 'https://alore.invalid/ai/v1',
+      apiKey: 'k',
+      minContract: '0.1.0-alpha.0',
+      maxRetries: 0,
+      fetch: async (url, init) => {
+        const { pathname, search } = new URL(String(url));
+        requests.push(`${init?.method} ${pathname.replace('/ai/v1/responses', '')}${search}`);
+        if (init?.method === 'POST') {
+          let sent = false;
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              pull(controller) {
+                if (sent) controller.error(new TypeError('connection reset'));
+                else
+                  controller.enqueue(
+                    encoder.encode(
+                      frame(0, { type: 'response.created', response: running }) + delta(1, 'one '),
+                    ),
+                  );
+                sent = true;
+              },
+            }),
+          );
+        }
+        if (!pathname.endsWith('/events')) return Response.json(running);
+        reads += 1;
+        if (reads === 1) throw new TypeError('still offline');
+        if (reads === 2) return new Response(delta(2, 'two '));
+        return new Response(
+          frame(3, {
+            type: 'response.completed',
+            response: {
+              ...running,
+              output: [
+                { type: 'message', content: [{ type: 'output_text', text: 'one two three' }] },
+              ],
+            },
+          }),
+        );
+      },
+    },
+    { orgRef: null, subjectRef: null, dataClass: 'synthetic' },
+  );
+  const turn = client.responses.streamTurn({ model: 'm', input: 'q' });
+  const dropped = await turn.done();
+  assert.equal(dropped.status, 'interrupted');
+  assert.match(String(dropped.error), /connection reset/);
+  const state = await turn.reconnect();
+  assert.equal(state.status, 'completed');
+  assert.equal(state.error, undefined);
+  assert.equal(state.items.get(0)?.parts.get(0)?.text, 'one two three');
+  assert.deepEqual(requests, [
+    'POST ',
+    'GET /resp_1/events?after=1',
+    'GET /resp_1/events?after=1',
+    'GET /resp_1',
+    'GET /resp_1/events?after=2',
+  ]);
+});
+
+test('citations without pages or without a file keep their source', () => {
+  const base = { offset_unit: 'unicode_scalars' as const, start_index: 0, end_index: 1 };
+  const file = normalizeCitation('Z', { type: 'file_citation', file_id: 'file-1', x_alore: base });
+  assert.deepEqual([file.fileId, file.pages], ['file-1', []]);
+
+  const decision = normalizeCitation(
+    'Z',
+    {
+      type: 'file_citation',
+      file_id: '',
+      x_alore: { ...base, source_id: 'j:decision-1', kind: 'jurisprudence' },
+    },
+    () => assert.fail('a decision has no file to resolve'),
+  );
+  assert.equal(decision.fileId, undefined);
+  assert.equal(decision.sourceId, 'j:decision-1');
+  assert.throws(
+    () =>
+      normalizeCitation('Z', {
+        type: 'file_citation',
+        file_id: '',
+        x_alore: { ...base, source_id: 'f:1#1', kind: 'file' },
+      }),
+    /non-empty file_id/,
+  );
 });
