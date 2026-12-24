@@ -1,4 +1,5 @@
 import { AloreProblemError, AloreProtocolError } from './errors.js';
+import { sleepAbortable } from './files.js';
 import type { AloreTransport } from './transport.js';
 import type {
   AloreRequestOptions,
@@ -288,6 +289,12 @@ export function createTurnReducer(): TurnReducer {
       }
     }
 
+    if (type === 'error') {
+      state.status = 'failed';
+      state.error = payload.error;
+      return record;
+    }
+
     // Terminal events always reconcile regardless of prior gaps.
     if (type === 'response.completed') {
       if (isPlainObject(payload.response)) {
@@ -438,6 +445,11 @@ export function createTurnReducer(): TurnReducer {
 
 // ---------------------------------------------------------------- Turn Streaming & Replay
 
+/**
+ * Read what `GET /responses/{id}/events` still retains, then the stored response when the events
+ * are gone or incomplete. A response that is still running comes back `in_progress` with the text
+ * received so far; `TurnHandle.reconnect()` waits for the end.
+ */
 export async function replayResponseEvents(
   transport: AloreTransport,
   responseId: string,
@@ -466,7 +478,6 @@ export async function replayResponseEvents(
       {
         method: 'GET',
         headers,
-        requireFeatures: ['responses.events@1'],
         isStreaming: true,
         maxRetries: 0,
         signal: opts?.signal,
@@ -503,10 +514,44 @@ export async function replayResponseEvents(
         timeout: opts?.timeout,
       },
     );
+    // The stored row of a running response has no output yet: keep the streamed text.
+    if (snapshot.status === 'in_progress' || snapshot.status === 'queued') {
+      reducer.state.status = 'in_progress';
+      return reducer.state;
+    }
     return reducer.reconcileSnapshot(snapshot);
   }
 
   return reducer.finalizeOnEOF();
+}
+
+const RECONNECT_POLL_MS = 1000;
+const DEFAULT_RECONNECT_TIMEOUT_MS = 120_000;
+
+/** Follow a turn to its end across dropped connections, until `timeoutMs`. */
+async function followResponse(
+  transport: AloreTransport,
+  responseId: string,
+  reducer: TurnReducer,
+  opts?: { signal?: AbortSignal; timeoutMs?: number },
+): Promise<TurnState> {
+  const deadline = Date.now() + (opts?.timeoutMs ?? DEFAULT_RECONNECT_TIMEOUT_MS);
+  for (;;) {
+    try {
+      const state = await replayResponseEvents(transport, responseId, {
+        afterEventId: reducer.state.lastEventId,
+        reducer,
+        signal: opts?.signal,
+      });
+      if (isTerminalStatus(state.status) || Date.now() >= deadline) return state;
+    } catch (err) {
+      const answered = err instanceof AloreProblemError && err.status !== undefined;
+      const retryable = !answered || err.status === 429 || Number(err.status) >= 500;
+      const protocolError = err instanceof AloreProtocolError;
+      if (opts?.signal?.aborted || protocolError || !retryable || Date.now() >= deadline) throw err;
+    }
+    await sleepAbortable(RECONNECT_POLL_MS, opts?.signal);
+  }
 }
 
 export function startResponsesTurn(
@@ -575,11 +620,11 @@ export function startResponsesTurn(
       }
       reducer.finalizeOnEOF();
     } catch (err) {
-      if (localAbort.signal.aborted) {
-        reducer.finalizeOnEOF();
-        return;
-      }
-      throw err;
+      // The connection dropped: the server may still finish a stored turn, so this is
+      // `interrupted`, not a failure. `reconnect()` picks it up.
+      if (err instanceof AloreProtocolError) throw err;
+      if (!localAbort.signal.aborted) reducer.state.error = err;
+      reducer.finalizeOnEOF();
     }
   }
 
@@ -623,7 +668,10 @@ export function startResponsesTurn(
       );
       reducer.state.status = 'cancelled';
     },
-    async reconnect(reconnectOpts?: { signal?: AbortSignal }): Promise<TurnState> {
+    async reconnect(reconnectOpts?: {
+      signal?: AbortSignal;
+      timeoutMs?: number;
+    }): Promise<TurnState> {
       const id = reducer.state.responseId;
       if (!id) {
         throw new AloreProtocolError(
@@ -631,11 +679,8 @@ export function startResponsesTurn(
           'Cannot reconnect turn before a response_id has been observed.',
         );
       }
-      return replayResponseEvents(transport, id, {
-        afterEventId: reducer.state.lastEventId,
-        reducer,
-        signal: reconnectOpts?.signal,
-      });
+      reducer.state.error = undefined;
+      return followResponse(transport, id, reducer, reconnectOpts);
     },
   };
 }
@@ -712,6 +757,7 @@ export function convertOffsetToUtf16(
  * - Never coerces point `file_citation.index` into a quote span.
  * - Validates 1-based `pages[]` (rejects 0 or negative page numbers).
  * - Resolves files strictly by `fileId` / `occurrenceId` (NEVER by `filename`).
+ * - A citation of case law, a statute or a tool has no file: it is identified by `sourceId`.
  */
 export function normalizeCitation<TFile = unknown>(
   text: string,
@@ -721,17 +767,19 @@ export function normalizeCitation<TFile = unknown>(
   if (!annotation || annotation.type !== 'file_citation' || !annotation.x_alore) {
     throw new AloreProtocolError(
       'missing_citation_extension',
-      'file_citation must carry x_alore with offset_unit, start_index, end_index and 1-based pages[].',
+      'file_citation must carry x_alore with offset_unit, start_index and end_index.',
     );
   }
   const ext = annotation.x_alore;
-  const fileId = ext.file_id ?? annotation.file_id;
-  if (typeof fileId !== 'string' || fileId.length === 0) {
+  const fileId = ext.file_id || annotation.file_id || undefined;
+  if (fileId === undefined && (!ext.source_id || (ext.kind ?? 'file') === 'file')) {
     throw new AloreProtocolError(
       'missing_citation_file_id',
-      'Citation must carry a non-empty file_id (filename lookup is forbidden).',
+      'A file citation must carry a non-empty file_id (filename lookup is forbidden).',
     );
   }
+  // Alore omits `pages` when the source has none.
+  const pages = ext.pages ?? [];
   if (
     typeof ext.start_index !== 'number' ||
     typeof ext.end_index !== 'number' ||
@@ -746,8 +794,8 @@ export function normalizeCitation<TFile = unknown>(
     );
   }
   if (
-    !Array.isArray(ext.pages) ||
-    ext.pages.some((p) => typeof p !== 'number' || !Number.isInteger(p) || p < 1)
+    !Array.isArray(pages) ||
+    pages.some((p) => typeof p !== 'number' || !Number.isInteger(p) || p < 1)
   ) {
     throw new AloreProtocolError(
       'invalid_citation_pages',
@@ -758,16 +806,21 @@ export function normalizeCitation<TFile = unknown>(
   const utf16Start = convertOffsetToUtf16(text, ext.start_index, ext.offset_unit);
   const utf16End = convertOffsetToUtf16(text, ext.end_index, ext.offset_unit);
 
-  const resolvedFile = resolveFile
-    ? resolveFile({
-        fileId,
-        vectorStoreId: ext.vector_store_id,
-        occurrenceId: ext.occurrence_id,
-      })
-    : undefined;
+  const resolvedFile =
+    resolveFile && fileId
+      ? resolveFile({
+          fileId,
+          vectorStoreId: ext.vector_store_id,
+          occurrenceId: ext.occurrence_id,
+        })
+      : undefined;
 
   return {
-    fileId,
+    ...(fileId ? { fileId } : {}),
+    ...(ext.source_id ? { sourceId: ext.source_id } : {}),
+    ...(ext.kind ? { kind: ext.kind } : {}),
+    ...(ext.label ? { label: ext.label } : {}),
+    ...(ext.locator ? { locator: ext.locator } : {}),
     ...(ext.vector_store_id ? { vectorStoreId: ext.vector_store_id } : {}),
     ...(ext.occurrence_id ? { occurrenceId: ext.occurrence_id } : {}),
     ...(ext.layout_id ? { layoutId: ext.layout_id } : {}),
@@ -777,7 +830,7 @@ export function normalizeCitation<TFile = unknown>(
     utf16Start,
     utf16End,
     quotedText: text.slice(utf16Start, utf16End),
-    pages: [...ext.pages],
+    pages: [...pages],
     ...(ext.verification_status ? { verificationStatus: ext.verification_status } : {}),
     ...(resolvedFile !== undefined ? { resolvedFile } : {}),
   };

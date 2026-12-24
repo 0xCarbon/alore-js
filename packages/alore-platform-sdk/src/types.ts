@@ -655,6 +655,19 @@ export interface StoredResponse extends BaseResponseRecord {
   readonly store: true;
 }
 
+export interface PersistedResponse {
+  object: string;
+  conversation_id: string;
+  response_id: string;
+  position: number;
+  persisted: boolean;
+  /** The response was already in the conversation. */
+  replayed: boolean;
+  /** The conversation had moved on since the response was made. */
+  head_advanced: boolean;
+  head_ordinal: number;
+}
+
 export type CanonicalIncludeValue =
   | 'file_search_call.results'
   | 'x_alore.receipt'
@@ -690,11 +703,18 @@ export interface CanonicalXAloreRequestExtension {
   };
   readiness?: CanonicalReadinessPolicy;
   max_wait_ms?: number;
-  require_retrieval?: 'first_step';
-  verification?: Record<string, unknown>;
+  require_retrieval?: boolean | 'first_step';
+  /** A mode, or the settings of the citation judge. */
+  verification?: 'off' | 'shadow' | 'inline' | Record<string, unknown>;
   privacy?: Record<string, unknown>;
-  history?: 'read_only';
+  history?: 'append' | 'read_only';
   base_item_id?: string;
+  /** Never store anything: the client holds the whole history. */
+  stateless?: boolean;
+  /** Summarize a client-held history into one `compaction` item instead of answering. */
+  compact?: boolean;
+  /** Fraction of the context window, in (0, 1], at which a turn compacts. */
+  compaction_threshold?: number | 'off';
   [key: string]: unknown;
 }
 
@@ -730,6 +750,8 @@ export interface ReadOnlyStreamRequest extends Omit<ReadOnlyResponseRequestBase,
 
 export type CitationOffsetUnit = 'utf8_bytes' | 'unicode_scalars';
 
+export type CitationSourceKind = 'file' | 'jurisprudence' | 'law' | 'tool';
+
 export interface RawFileCitationAnnotation {
   type: 'file_citation';
   file_id?: string;
@@ -739,8 +761,16 @@ export interface RawFileCitationAnnotation {
     offset_unit: CitationOffsetUnit;
     start_index: number;
     end_index: number;
-    pages: readonly number[];
+    /** One-based; absent when the cited source has no pages. */
+    pages?: readonly number[];
     file_id?: string;
+    /** The cited source, a key into the response's `x_alore.citations[]`. */
+    source_id?: string;
+    kind?: CitationSourceKind;
+    label?: string;
+    locator?: string;
+    cited_text?: string;
+    grounding?: Record<string, unknown>;
     vector_store_id?: string;
     occurrence_id?: string;
     layout_id?: string;
@@ -757,7 +787,12 @@ export interface CitationFileRef {
 export type ResolveFileFn<TFile = unknown> = (ref: CitationFileRef) => TFile | undefined;
 
 export interface NormalizedCitation<TFile = unknown> {
-  fileId: string;
+  /** Absent for case law, statutes and tools, which `sourceId` identifies. */
+  fileId?: string;
+  sourceId?: string;
+  kind?: CitationSourceKind;
+  label?: string;
+  locator?: string;
   vectorStoreId?: string;
   occurrenceId?: string;
   layoutId?: string;
@@ -860,10 +895,16 @@ export interface TurnHandle {
   done(): Promise<TurnState>;
   /** Abort only the local HTTP/SSE reader; leaves a stored server turn running. */
   detach(): void;
-  /** Explicitly invoke `POST /responses/{id}/cancel` (or Assistants run cancel) and abort locally. */
+  /**
+   * Stop reading, then ask the server to stop with `POST /responses/{id}/cancel`. Rejects when the
+   * server cannot cancel this response; it then runs to its end, and `reconnect()` still reads it.
+   */
   cancel(): Promise<void>;
-  /** Reconnect via `GET /responses/{id}/events?after=...` (`Last-Event-ID`) with `GET /responses/{id}` fallback. */
-  reconnect(opts?: { signal?: AbortSignal }): Promise<TurnState>;
+  /**
+   * Follow the turn to its end after a dropped connection: retained events after the last one seen,
+   * then the stored response. After `timeoutMs` (default 120 s) returns the state reached so far.
+   */
+  reconnect(opts?: { signal?: AbortSignal; timeoutMs?: number }): Promise<TurnState>;
 }
 
 export interface StreamTurnRequest {
@@ -938,7 +979,7 @@ export interface AloreClient {
       response: StoredResponse | StoredResponseId,
       opts?: { allowAdvanced?: boolean },
       reqOpts?: AloreWriteOptions,
-    ): Promise<void>;
+    ): Promise<PersistedResponse>;
   };
   responses: {
     readOnly(req: ReadOnlyStoredRequest, opts?: AloreWriteOptions): Promise<StoredResponse>;

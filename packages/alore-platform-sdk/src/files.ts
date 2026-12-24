@@ -423,7 +423,7 @@ function isReadinessSatisfied(
   return readiness.membership?.status === 'completed';
 }
 
-function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+export function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
