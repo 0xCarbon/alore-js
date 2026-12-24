@@ -67,7 +67,7 @@ test('published dist entrypoints and declarations exist for all subpaths', async
   const browserMod = (await import(
     pathToFileURL(join(pkgRoot, './dist/browser.js')).href
   )) as Record<string, unknown>;
-  assert.equal(typeof browserMod.aloreBrowserClient, 'function');
+  assert.equal(typeof browserMod.uploadFromBrowser, 'function');
   assert.equal('aloreClient' in browserMod, false, 'browser subpath must not export aloreClient');
   assert.equal(
     'verifyWebhook' in browserMod,

@@ -4,7 +4,6 @@ import { createHash, createHmac } from 'node:crypto';
 import { test } from 'node:test';
 import OpenAI from 'openai';
 
-import { aloreBrowserClient } from '../src/browser.js';
 import {
   aloreClient,
   AloreConflictError,
@@ -473,43 +472,7 @@ test('per-client expiring /meta cache isolates orgs/credentials, respects ETag r
 
 // ---------------------------------------------------------------- browser & worker subpaths
 
-test('browser client enforces grant-supplier-only (no static apiKey) and worker client falls back silently', async () => {
-  assert.throws(
-    () =>
-      aloreBrowserClient(
-        {
-          baseURL: 'https://synthetic.invalid/ai/v1',
-          grantSupplier: () => 'grant-1',
-          minContract: '0.1.0-alpha.1',
-          // @ts-expect-error static apiKey is forbidden on browser client
-          apiKey: 'secret',
-        },
-        { orgRef: 'org-1', subjectRef: 'user-1', dataClass: 'customer' },
-      ),
-    /apiKey/i,
-  );
-
-  let seenAuth: string | null = null;
-  let seenGrant: string | null = null;
-  const browser = aloreBrowserClient(
-    {
-      baseURL: 'https://synthetic.invalid/ai/v1',
-      grantSupplier: async () => 'short-lived-grant',
-      minContract: '0.1.0-alpha.1',
-      fetch: async (_url, init) => {
-        const h = new Headers(init?.headers);
-        seenAuth = h.get('authorization');
-        seenGrant = h.get('x-alore-grant');
-        return Response.json({ contract: '0.1.0-alpha.1', features: {} });
-      },
-    },
-    { orgRef: 'org-1', subjectRef: 'user-1', dataClass: 'customer' },
-  );
-  const meta = await browser.meta();
-  assert.equal(meta.contract, '0.1.0-alpha.1');
-  assert.equal(seenAuth, null);
-  assert.equal(seenGrant, 'short-lived-grant');
-
+test('worker client falls back silently', async () => {
   // Worker fallback when no factory or factory throws (e.g. CSP)
   const noFactory = createBlake3WorkerClient();
   const fallback1 = await noFactory.hash(new Uint8Array([1, 2, 3]));
@@ -712,76 +675,7 @@ test('non-replayable ReadableStream body is never retried on 503 and AbortSignal
   assert.equal(activeListeners, 0);
 });
 
-test('browser.meta() caches per-client with TTL, invalidates on ETag/resetMetaCache, validates shape, and worker recreates after crash', async () => {
-  resetMetaCache();
-  let metaFetches = 0;
-  let currentEtag = 'v1';
-  let malformedMeta = false;
-
-  const browser = aloreBrowserClient(
-    {
-      baseURL: 'https://synthetic.invalid/ai/v1',
-      grantSupplier: () => 'short-lived-grant',
-      minContract: '0.1.0-alpha.1',
-      metaCacheTtlMs: 60_000,
-      maxRetries: 0,
-      fetch: async (url) => {
-        const path = new URL(String(url)).pathname;
-        if (path === '/ai/v1/meta') {
-          metaFetches += 1;
-          if (malformedMeta) {
-            return Response.json({ contract: '0.1.0-alpha.1', features: 'not-an-array' });
-          }
-          return new Response(
-            JSON.stringify({ contract: '0.1.0-alpha.1', features: { [`etag-${currentEtag}`]: 1 } }),
-            {
-              status: 200,
-              headers: {
-                'content-type': 'application/json',
-                'alore-features-etag': currentEtag,
-              },
-            },
-          );
-        }
-        return new Response(JSON.stringify({ id: 'f-1', status: 'processed' }), {
-          status: 200,
-          headers: {
-            'content-type': 'application/json',
-            'alore-features-etag': currentEtag,
-          },
-        });
-      },
-    },
-    { orgRef: 'org-browser', subjectRef: 'user-1', dataClass: 'customer' },
-  );
-
-  // Cached hit
-  const m1 = await browser.meta();
-  const m2 = await browser.meta();
-  assert.equal(metaFetches, 1);
-  assert.deepEqual(m1.features, { 'etag-v1': 1 });
-  assert.deepEqual(m2.features, { 'etag-v1': 1 });
-
-  // Passive ETag change on another endpoint invalidates browser meta cache
-  currentEtag = 'v2';
-  await browser.files.retrieve('f-1');
-  const m3 = await browser.meta();
-  assert.equal(metaFetches, 2);
-  assert.deepEqual(m3.features, { 'etag-v2': 1 });
-
-  // Epoch-based resetMetaCache() invalidates browser cache without retaining references
-  resetMetaCache();
-  const m4 = await browser.meta();
-  assert.equal(metaFetches, 3);
-  assert.deepEqual(m4.features, { 'etag-v2': 1 });
-
-  // Malformed features rejected by assertAloreMeta
-  malformedMeta = true;
-  await assert.rejects(
-    () => browser.meta({ refresh: true }),
-    (err: unknown) => err instanceof TypeError && /Invalid GET \/meta features/.test(err.message),
-  );
-
+test('a crashed hash worker is replaced on the next hash()', async () => {
   // Worker crash terminates dead worker and spawns a fresh worker on next hash()
   let factoryCalls = 0;
   let firstWorkerTerminated = false;

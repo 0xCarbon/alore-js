@@ -9,6 +9,10 @@ import {
   type AloreFileObject,
   type AloreFileStatusOrUnknown,
   type AloreFileStatusValue,
+  type AloreRequestOptions,
+  type AloreWriteOptions,
+  type BrowserUploadRequest,
+  type BrowserUploadSession,
   type FileFromUrlOptions,
   type FileFromUrlRequest,
   type FilePageEntry,
@@ -34,6 +38,9 @@ export const DEFAULT_MAX_STREAM_BUFFER_BYTES = 64 * 1024 * 1024; // 64 MiB cap f
 const MIN_AIMD_CONCURRENCY = 1;
 const MAX_UPLOAD_CONCURRENCY = 8;
 const DEFAULT_PART_MAX_RETRIES = 3;
+const DEFAULT_OFFLINE_TIMEOUT_MS = 5 * 60_000;
+const DEFAULT_PART_TIMEOUT_MS = 5 * 60_000;
+const MAX_OFFLINE_DELAY_MS = 5000;
 
 const FILE_STATUS_SET = new Set<string>(ALORE_FILE_STATUSES);
 const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
@@ -690,12 +697,20 @@ async function readSliceAsBlob(
   return new Blob([copy], { type: mimeType });
 }
 
-function verifyResumedPartIntegrity(
+/** Off the main thread where Web Crypto exists: hashing 8 MiB in JavaScript freezes a page. */
+async function sha256HexAsync(bytes: Uint8Array): Promise<string> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) return sha256Hex(bytes);
+  const digest = new Uint8Array(await subtle.digest('SHA-256', bytes));
+  return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function verifyResumedPartIntegrity(
   uploadId: string,
   ordinal: number,
   existing: UploadReceivedPart,
   localBytes: Uint8Array,
-): void {
+): Promise<void> {
   if (existing.bytes !== localBytes.byteLength) {
     throw new AloreProtocolError(
       'resume_source_mismatch',
@@ -708,7 +723,7 @@ function verifyResumedPartIntegrity(
       `Upload ${uploadId} part ${ordinal} is missing x_alore.parts[].sha256 integrity digest; cannot safely reuse acknowledged part — start a fresh upload.`,
     );
   }
-  const localSha256 = sha256Hex(localBytes);
+  const localSha256 = await sha256HexAsync(localBytes);
   if (localSha256 !== existing.sha256.trim().toLowerCase()) {
     throw new AloreProtocolError(
       'resume_source_mismatch',
@@ -717,46 +732,58 @@ function verifyResumedPartIntegrity(
   }
 }
 
-/**
- * Redeem a one-use create grant on `POST /uploads` and extract the required in-memory upload-scoped
- * session credential (`x_alore.upload_token`). Credentials stay strictly in memory.
- */
-export async function redeemUploadGrant(
+/** Create an upload and a token that lets a browser send only that upload. */
+export async function createBrowserUploadSession(
   transport: AloreTransport,
-  params: {
-    filename: string;
-    mimeType: string;
-    bytes: number;
-    purpose?: string;
-    createGrant: string;
-    idempotencyKey?: string;
-    signal?: AbortSignal;
-  },
-): Promise<{ session: UploadSession; uploadToken: string }> {
-  if (typeof params.createGrant !== 'string' || params.createGrant.trim().length === 0) {
-    throw new TypeError('createGrant must be a non-empty string');
-  }
+  params: BrowserUploadRequest,
+  opts?: AloreWriteOptions,
+): Promise<BrowserUploadSession> {
   const session = await transport.requestJson<UploadSession>('/uploads', {
     method: 'POST',
-    grantOverride: params.createGrant,
-    idempotencyKey: params.idempotencyKey,
-    signal: params.signal,
     body: {
       filename: params.filename,
       mime_type: params.mimeType,
       bytes: params.bytes,
       purpose: params.purpose ?? 'assistants',
     },
+    ...opts,
   });
-  const uploadToken =
-    typeof session.x_alore?.upload_token === 'string' ? session.x_alore.upload_token.trim() : '';
-  if (uploadToken.length === 0) {
+  return issueUploadToken(transport, session.id, { ...opts, headers: opts?.headers });
+}
+
+/** Issue a new token for a pending upload, after checking that its user may still send it. */
+export async function issueUploadToken(
+  transport: AloreTransport,
+  uploadId: string,
+  opts?: AloreRequestOptions,
+): Promise<BrowserUploadSession> {
+  const issued = await transport.requestJson<{
+    upload_token?: unknown;
+    expires_at?: unknown;
+    part_size_bytes?: unknown;
+  }>(`/uploads/${encodeURIComponent(uploadId)}/token`, {
+    method: 'POST',
+    headers: opts?.headers,
+    signal: opts?.signal,
+    timeout: opts?.timeout,
+  });
+  if (
+    typeof issued.upload_token !== 'string' ||
+    issued.upload_token.length === 0 ||
+    typeof issued.expires_at !== 'number' ||
+    typeof issued.part_size_bytes !== 'number'
+  ) {
     throw new AloreProtocolError(
-      'missing_upload_token',
-      `POST /uploads with createGrant did not return a non-empty x_alore.upload_token for upload ${session.id}.`,
+      'invalid_upload_token_response',
+      `POST /uploads/${uploadId}/token returned an invalid token envelope.`,
     );
   }
-  return { session, uploadToken };
+  return {
+    uploadId,
+    uploadToken: issued.upload_token,
+    expiresAt: issued.expires_at,
+    partSizeBytes: issued.part_size_bytes,
+  };
 }
 
 export async function inspectUploadSession(
@@ -799,8 +826,11 @@ export async function inspectUploadSession(
 /**
  * Resumable 8 MiB / 4-way parallel numbered upload coordinator supporting `UploadSource`
  * (`Blob`/`File`, `Uint8Array`, range reader, or one-shot stream), `GET /uploads/{id}` recovery,
- * duplicate `part_ids` guard, `AbortSignal` detach vs explicit `cancel()`, and in-memory
- * `x_alore.upload_token` redemption & refresh.
+ * duplicate `part_ids` guard, and `AbortSignal` detach vs explicit `cancel()`.
+ *
+ * A dropped connection is retried for up to `offlineTimeoutMs`. Resending a numbered part is safe:
+ * Alore answers a part it already has with the same id. Completion is not repeated blindly: the
+ * upload is inspected first, since the lost answer may have been a success.
  */
 export function startResumableUpload(
   transport: AloreTransport,
@@ -819,6 +849,10 @@ export function startResumableUpload(
   if (!Number.isSafeInteger(partMaxRetries) || partMaxRetries < 0) {
     throw new RangeError('partMaxRetries must be a non-negative safe integer');
   }
+  const offlineTimeoutMs = opts.offlineTimeoutMs ?? DEFAULT_OFFLINE_TIMEOUT_MS;
+  if (!Number.isFinite(offlineTimeoutMs) || offlineTimeoutMs < 0) {
+    throw new RangeError('offlineTimeoutMs must be a non-negative finite number');
+  }
   const initialConcurrency = Math.min(
     MAX_UPLOAD_CONCURRENCY,
     Math.max(1, opts.concurrency ?? DEFAULT_UPLOAD_CONCURRENCY),
@@ -836,7 +870,7 @@ export function startResumableUpload(
   }
 
   let activeUploadId: string | undefined = opts.uploadId;
-  let uploadToken: string | undefined;
+  let { uploadToken } = opts;
   let resolveUploadId!: (id: string) => void;
   let rejectUploadId!: (err: unknown) => void;
   const uploadIdPromise = new Promise<string>((resolve, reject) => {
@@ -849,28 +883,73 @@ export function startResumableUpload(
   const authHeaderForUpload = (): string | undefined =>
     uploadToken ? `Bearer ${uploadToken}` : undefined;
 
+  let refreshing: Promise<void> | undefined;
+  /** Parts fail together when the token expires; they share one refresh. */
+  function refreshToken(uploadId: string): Promise<void> {
+    refreshing ??= (async () => {
+      try {
+        uploadToken = await opts.refreshUploadToken!(uploadId);
+      } finally {
+        refreshing = undefined;
+      }
+    })();
+    return refreshing;
+  }
+
   async function withUploadTokenRefresh<T>(fn: () => Promise<T>): Promise<T> {
+    const usedToken = uploadToken;
     try {
       return await fn();
     } catch (err) {
-      const isAuthExpired =
-        err instanceof AloreProblemError &&
-        (err.status === 401 ||
-          err.status === 403 ||
-          err.problem.error.code === 'upload_token_expired');
-      if (isAuthExpired && activeUploadId && opts.refreshUploadToken) {
-        uploadToken = await opts.refreshUploadToken(activeUploadId);
-        return fn();
-      }
-      throw err;
+      const rejected =
+        err instanceof AloreProblemError && (err.status === 401 || err.status === 403);
+      if (!rejected || !activeUploadId || !opts.refreshUploadToken) throw err;
+      if (uploadToken === usedToken) await refreshToken(activeUploadId);
+      return fn();
     }
   }
 
-  function computePartBackoffMs(err: AloreProblemError, attempt: number): number {
-    if (err.retryAfterMs !== undefined && Number.isFinite(err.retryAfterMs)) {
-      return Math.min(5000, Math.max(0, err.retryAfterMs));
+  /** How long to wait before trying again after `err`, or `null` to give up. */
+  function createRetryPolicy(): (err: unknown) => number | null {
+    let attempt = 0;
+    let offlineSince: number | undefined;
+    return (err) => {
+      if (localAbort.signal.aborted || err instanceof AloreProtocolError) return null;
+      if (!(err instanceof AloreProblemError)) {
+        // No answer at all: the connection dropped or timed out.
+        offlineSince ??= Date.now();
+        if (Date.now() - offlineSince >= offlineTimeoutMs) return null;
+        attempt += 1;
+        return Math.min(MAX_OFFLINE_DELAY_MS, 250 * 2 ** (attempt - 1));
+      }
+      if (offlineSince !== undefined) {
+        offlineSince = undefined;
+        attempt = 0;
+      }
+      const transient =
+        [408, 429, 500, 502, 503, 504].includes(Number(err.status)) ||
+        // Our own earlier request, still being stored.
+        err.problem.error.code === 'part_upload_in_flight';
+      if (!transient || attempt >= partMaxRetries) return null;
+      attempt += 1;
+      if (err.retryAfterMs !== undefined && Number.isFinite(err.retryAfterMs)) {
+        return Math.min(5000, Math.max(0, err.retryAfterMs));
+      }
+      return Math.min(2000, 50 * 2 ** (attempt - 1));
+    };
+  }
+
+  async function withRetries<T>(fn: () => Promise<T>): Promise<T> {
+    const nextDelay = createRetryPolicy();
+    for (;;) {
+      try {
+        return await fn();
+      } catch (err) {
+        const delayMs = nextDelay(err);
+        if (delayMs === null) throw err;
+        await sleepAbortable(delayMs, localAbort.signal);
+      }
     }
-    return Math.min(2000, 50 * 2 ** attempt);
   }
 
   async function uploadSinglePart(
@@ -885,7 +964,8 @@ export function startResumableUpload(
         method: 'POST',
         headers: { 'X-Alore-Part-Number': String(partNumber) },
         rawBody: form,
-        maxRetries: 0, // AIMD part coordinator owns transient 429/503 retries and slice reopening.
+        maxRetries: 0, // The part coordinator owns retries and slice reopening.
+        timeout: opts.partTimeoutMs ?? DEFAULT_PART_TIMEOUT_MS,
         signal: localAbort.signal,
         authorizationOverride: authHeaderForUpload(),
       }),
@@ -915,29 +995,68 @@ export function startResumableUpload(
       seen.add(partId);
     }
 
-    const completed = await withUploadTokenRefresh(() =>
-      transport.requestJson<UploadSession>(`/uploads/${encodeURIComponent(uploadId)}/complete`, {
-        method: 'POST',
-        body: { part_ids: orderedPartIds },
-        idempotencyKey: opts.idempotencyKey,
-        maxRetries: 0, // Never blindly retry upload completion (especially HTTP 409).
+    let unanswered = false;
+    const completed = await withRetries(async () => {
+      if (unanswered) {
+        const current = await inspect(uploadId);
+        if (current.status !== 'pending') return current;
+      }
+      unanswered = true;
+      try {
+        return await withUploadTokenRefresh(() =>
+          transport.requestJson<UploadSession>(
+            `/uploads/${encodeURIComponent(uploadId)}/complete`,
+            {
+              method: 'POST',
+              body: { part_ids: orderedPartIds },
+              maxRetries: 0,
+              signal: localAbort.signal,
+              authorizationOverride: authHeaderForUpload(),
+            },
+          ),
+        );
+      } catch (err) {
+        // Browsers resend a request by themselves when a reused connection resets, so a conflict
+        // can mean that the first copy completed the upload.
+        if (err instanceof AloreProblemError && err.status === 409) {
+          const current = await inspect(uploadId);
+          if (current.status === 'completed') return current;
+        }
+        throw err;
+      }
+    });
+    return completedResult(completed);
+  }
+
+  function inspect(uploadId: string): Promise<UploadSession> {
+    return withUploadTokenRefresh(() =>
+      inspectUploadSession(transport, uploadId, {
         signal: localAbort.signal,
+        maxRetries: 0,
         authorizationOverride: authHeaderForUpload(),
       }),
     );
+  }
 
-    const fileId = completed.file?.id ?? completed.file_id;
+  function completedResult(session: UploadSession): {
+    uploadId: string;
+    fileId: string;
+    file?: AloreFileObject;
+  } {
+    if (session.status !== 'completed') {
+      throw new AloreProtocolError(
+        `upload_${session.status}`,
+        `Upload ${session.id} is ${session.status} and cannot be completed.`,
+      );
+    }
+    const fileId = session.file?.id ?? session.file_id;
     if (!fileId) {
       throw new AloreProtocolError(
         'missing_completed_file_id',
-        `Completed upload ${uploadId} did not return a committed file id.`,
+        `Completed upload ${session.id} did not return a committed file id.`,
       );
     }
-    return {
-      uploadId,
-      fileId,
-      ...(completed.file ? { file: completed.file } : {}),
-    };
+    return { uploadId: session.id, fileId, ...(session.file ? { file: session.file } : {}) };
   }
 
   async function openOrResumeSession(
@@ -958,29 +1077,17 @@ export function startResumableUpload(
     const ackedByOrdinal = new Map<number, UploadReceivedPart>();
 
     if (opts.uploadId) {
-      session = await inspectUploadSession(transport, opts.uploadId, {
-        signal: localAbort.signal,
-        authorizationOverride: authHeaderForUpload(),
+      const { uploadId } = opts;
+      session = await withRetries(async () => {
+        // After a page reload only the upload id is known.
+        if (!uploadToken && opts.refreshUploadToken) await refreshToken(uploadId);
+        return inspect(uploadId);
       });
       activeUploadId = session.id;
       resolveUploadId(session.id);
 
       if (session.status === 'completed') {
-        const existingFileId = session.file?.id ?? session.file_id;
-        if (!existingFileId) {
-          throw new AloreProtocolError(
-            'completed_upload_missing_file',
-            `Upload ${session.id} is completed but carries no file id.`,
-          );
-        }
-        return {
-          completed: true,
-          result: {
-            uploadId: session.id,
-            fileId: existingFileId,
-            ...(session.file ? { file: session.file } : {}),
-          },
-        };
+        return { completed: true, result: completedResult(session) };
       }
       if (session.status !== 'pending') {
         throw new AloreProtocolError(
@@ -998,20 +1105,6 @@ export function startResumableUpload(
         const ordinal = received.part_ordinal ?? received.part_number;
         ackedByOrdinal.set(ordinal, received);
       }
-    } else if (opts.createGrant) {
-      const redeemed = await redeemUploadGrant(transport, {
-        filename: opts.filename,
-        mimeType: opts.mimeType,
-        bytes: totalBytes,
-        purpose,
-        createGrant: opts.createGrant,
-        idempotencyKey: opts.idempotencyKey,
-        signal: localAbort.signal,
-      });
-      session = redeemed.session;
-      uploadToken = redeemed.uploadToken;
-      activeUploadId = session.id;
-      resolveUploadId(session.id);
     } else {
       session = await transport.requestJson<UploadSession>('/uploads', {
         method: 'POST',
@@ -1024,12 +1117,6 @@ export function startResumableUpload(
           purpose,
         },
       });
-      if (
-        typeof session.x_alore?.upload_token === 'string' &&
-        session.x_alore.upload_token.length > 0
-      ) {
-        uploadToken = session.x_alore.upload_token;
-      }
       activeUploadId = session.id;
       resolveUploadId(session.id);
     }
@@ -1042,27 +1129,10 @@ export function startResumableUpload(
     ordinal: number,
     bytes: Uint8Array,
   ): Promise<string> {
-    let attempt = 0;
-    for (;;) {
-      if (localAbort.signal.aborted) {
-        throw localAbort.signal.reason ?? new DOMException('Aborted', 'AbortError');
-      }
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      const blob = new Blob([copy], { type: opts.mimeType });
-      try {
-        return await uploadSinglePart(uploadId, ordinal, blob);
-      } catch (err) {
-        const isTransient =
-          err instanceof AloreProblemError && (err.status === 429 || err.status === 503);
-        if (!isTransient || attempt >= partMaxRetries) {
-          throw err;
-        }
-        const backoffMs = computePartBackoffMs(err, attempt);
-        attempt += 1;
-        await sleepAbortable(backoffMs, localAbort.signal);
-      }
-    }
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const blob = new Blob([copy], { type: opts.mimeType });
+    return withRetries(() => uploadSinglePart(uploadId, ordinal, blob));
   }
 
   async function runSizedStream(
@@ -1094,7 +1164,7 @@ export function startResumableUpload(
       nextOrdinal += 1;
       const existing = ackedByOrdinal.get(ordinal);
       if (existing) {
-        verifyResumedPartIntegrity(session.id, ordinal, existing, partBytes);
+        await verifyResumedPartIntegrity(session.id, ordinal, existing, partBytes);
         orderedPartIds.push(existing.id);
         uploadedBytes += partBytes.byteLength;
       } else {
@@ -1267,7 +1337,7 @@ export function startResumableUpload(
       const existing = ackedByOrdinal.get(ordinal);
       if (existing) {
         const localSlice = await readSliceAsUint8Array(rewindable, start, end, localAbort.signal);
-        verifyResumedPartIntegrity(session.id, ordinal, existing, localSlice);
+        await verifyResumedPartIntegrity(session.id, ordinal, existing, localSlice);
         partIdsByOrdinal.set(ordinal, existing.id);
         uploadedBytes += localSlice.byteLength;
       } else {
@@ -1320,7 +1390,7 @@ export function startResumableUpload(
     const uploadOrdinalWithAimd = async (ordinal: number): Promise<void> => {
       const start = (ordinal - 1) * partSizeBytes;
       const end = Math.min(totalBytes, start + partSizeBytes);
-      let attempt = 0;
+      const nextDelay = createRetryPolicy();
       let holdingSlot = true;
 
       try {
@@ -1354,28 +1424,15 @@ export function startResumableUpload(
             });
             return;
           } catch (err) {
-            const isTransient =
-              err instanceof AloreProblemError && (err.status === 429 || err.status === 503);
-            if (isTransient) {
-              consecutiveOk = 0;
-              currentConcurrency = Math.max(
-                MIN_AIMD_CONCURRENCY,
-                Math.floor(currentConcurrency / 2),
-              );
-              if (attempt < partMaxRetries) {
-                const backoffMs = computePartBackoffMs(err, attempt);
-                attempt += 1;
-                holdingSlot = false;
-                releaseSlot();
-                await sleepAbortable(backoffMs, localAbort.signal);
-                await acquireSlot();
-                holdingSlot = true;
-              } else {
-                throw err;
-              }
-            } else {
-              throw err;
-            }
+            const delayMs = nextDelay(err);
+            if (delayMs === null) throw err;
+            consecutiveOk = 0;
+            currentConcurrency = Math.max(MIN_AIMD_CONCURRENCY, Math.floor(currentConcurrency / 2));
+            holdingSlot = false;
+            releaseSlot();
+            await sleepAbortable(delayMs, localAbort.signal);
+            await acquireSlot();
+            holdingSlot = true;
           }
         }
       } catch (err) {

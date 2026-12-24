@@ -207,7 +207,6 @@ export interface TransportConfig {
   baseURL: string;
   apiKey?: string;
   authMode?: AloreAuthMode;
-  grantSupplier?: () => string | Promise<string>;
   minContract: string;
   maxContract?: string;
   tenancyHeaders: Record<string, string>;
@@ -231,8 +230,6 @@ export interface TransportRequestOptions extends AloreRequestOptions {
   isStreaming?: boolean;
   /** Optional explicit bearer/upload-token override (used by upload session credentials). */
   authorizationOverride?: string;
-  /** Optional explicit one-use `X-Alore-Grant` override (used by `redeemUploadGrant`). */
-  grantOverride?: string;
 }
 
 export interface AloreTransport {
@@ -312,7 +309,6 @@ export function createAloreTransport(cfg: TransportConfig): AloreTransport {
   async function applyAuthAndTenancy(
     headers: Headers,
     authorizationOverride?: string,
-    grantOverride?: string,
   ): Promise<void> {
     // Strip any caller-provided reserved tenancy headers before injecting bound tenancy.
     for (const reserved of RESERVED_TENANCY_HEADERS) {
@@ -322,31 +318,10 @@ export function createAloreTransport(cfg: TransportConfig): AloreTransport {
       headers.set(k, v);
     }
 
-    if (grantOverride !== undefined) {
-      if (grantOverride.trim().length === 0 || /[\r\n]/.test(grantOverride)) {
-        throw new TypeError('grantOverride must be a non-empty single-line string');
-      }
-      headers.delete('x-api-key');
-      headers.delete('authorization');
-      headers.set('X-Alore-Grant', grantOverride);
-      return;
-    }
-
     if (authorizationOverride) {
       headers.delete('x-api-key');
       headers.delete('x-alore-grant');
       headers.set('Authorization', authorizationOverride);
-      return;
-    }
-
-    if (cfg.grantSupplier) {
-      headers.delete('x-api-key');
-      headers.delete('authorization');
-      const grant = await cfg.grantSupplier();
-      if (typeof grant !== 'string' || grant.trim().length === 0) {
-        throw new TypeError('grantSupplier must resolve to a non-empty grant token');
-      }
-      headers.set('X-Alore-Grant', grant);
       return;
     }
 
@@ -370,7 +345,6 @@ export function createAloreTransport(cfg: TransportConfig): AloreTransport {
       isStreaming?: boolean;
       requireFeatures?: readonly string[];
       authorizationOverride?: string;
-      grantOverride?: string;
       throwOnAloreProblem: boolean;
       timeout?: number;
     },
@@ -388,7 +362,7 @@ export function createAloreTransport(cfg: TransportConfig): AloreTransport {
     }
 
     mergeRequireFeaturesHeader(headers, control.requireFeatures);
-    await applyAuthAndTenancy(headers, control.authorizationOverride, control.grantOverride);
+    await applyAuthAndTenancy(headers, control.authorizationOverride);
 
     const idemKey = headers.get('idempotency-key');
     if (idemKey !== null) {
@@ -579,7 +553,6 @@ export function createAloreTransport(cfg: TransportConfig): AloreTransport {
         isStreaming: opts.isStreaming,
         requireFeatures: opts.requireFeatures,
         authorizationOverride: opts.authorizationOverride,
-        grantOverride: opts.grantOverride,
         throwOnAloreProblem: true,
         timeout: opts.timeout,
       },

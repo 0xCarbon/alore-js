@@ -5429,6 +5429,28 @@ paths:
                 $ref: "#/components/schemas/AloreUploadSession"
         default:
           $ref: "#/components/responses/AloreProblem"
+  /uploads/{upload_id}/token:
+    post:
+      operationId: alore_post_uploads_upload_id_token
+      summary: Issue a short-lived token that lets a browser send this upload only
+      tags:
+        - x-alore
+      x-status: live
+      parameters:
+        - name: upload_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Token for this upload.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AloreUploadToken"
+        default:
+          $ref: "#/components/responses/AloreProblem"
   /uploads/{upload_id}/claim:
     post:
       operationId: alore_post_uploads_upload_id_claim
@@ -24868,6 +24890,8 @@ components:
       $ref: ../schemas/file-pages-response.schema.json
     AloreFileReadiness:
       $ref: ../schemas/file-readiness.schema.json
+    AloreUploadToken:
+      $ref: ../schemas/upload-token.schema.json
     AloreUploadSession:
       $ref: ../schemas/upload-session.schema.json
     AloreResponseRequestExtension:
