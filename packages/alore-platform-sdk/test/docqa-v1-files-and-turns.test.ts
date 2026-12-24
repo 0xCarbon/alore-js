@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { aloreBrowserClient } from '../src/browser.js';
+import { uploadFromBrowser } from '../src/browser.js';
 import { sha256Hex } from '../src/crypto.js';
 import {
   aloreClient,
@@ -272,7 +272,7 @@ test('files.waitFor checks store coverage for search_ready, respects AbortSignal
 
 // ---------------------------------------------------------------- Resumable Uploads + Upload Token Exchange
 
-test('resumable upload: GET /uploads/{id} recovery, X-Alore-Part-Number, create-grant -> upload_token refresh, and cancel()', async () => {
+test('resumable upload: GET /uploads/{id} recovery, X-Alore-Part-Number, upload token refresh, and cancel()', async () => {
   const uploadedOrdinals: number[] = [];
   const seenAuthHeaders: string[] = [];
   let completedPartIds: string[] = [];
@@ -416,7 +416,7 @@ test('resumable upload: GET /uploads/{id} recovery, X-Alore-Part-Number, create-
   assert.deepEqual(uploadedOrdinals.sort(), [2, 3]);
   assert.deepEqual(completedPartIds, ['part-existing-1', 'part-new-2', 'part-new-3']);
 
-  // 2. Create-grant -> upload_token redemption + automatic refresh on 401
+  // 2. A token that expires between parts is refreshed on 401
   uploadedOrdinals.length = 0;
   let refreshCalls = 0;
   const grantHandle = client.files.upload(bytes, {
@@ -424,7 +424,7 @@ test('resumable upload: GET /uploads/{id} recovery, X-Alore-Part-Number, create-
     mimeType: 'application/octet-stream',
     partSizeBytes: 4,
     concurrency: 1,
-    createGrant: 'one-use-create-grant',
+    uploadToken: 'utok-v1',
     refreshUploadToken: async (id) => {
       refreshCalls += 1;
       assert.equal(id, 'up-grant-1');
@@ -926,72 +926,6 @@ test('uploads.upload refuses to reuse acknowledged parts when local bytes change
 
   assert.equal(partPosts, 0);
   assert.equal(completePosts, 0);
-});
-
-test('createGrant upload fails closed with missing_upload_token when POST /uploads omits x_alore.upload_token (zero /parts or fallback auth sends)', async () => {
-  const requests: Array<{
-    method: string;
-    path: string;
-    auth: string | null;
-    grant: string | null;
-  }> = [];
-
-  const client = aloreClient(
-    {
-      baseURL: 'https://synthetic.invalid/ai/v1',
-      apiKey: 'sk-default-secret-must-not-be-used',
-      minContract: '0.1.0-alpha.1',
-      maxRetries: 0,
-      fetch: async (url, init) => {
-        const path = new URL(String(url)).pathname;
-        const method = init?.method ?? 'GET';
-        const headers = new Headers(init?.headers);
-        requests.push({
-          method,
-          path,
-          auth: headers.get('authorization'),
-          grant: headers.get('x-alore-grant'),
-        });
-        if (method === 'POST' && path === '/ai/v1/uploads') {
-          return Response.json({
-            id: 'up-no-token-1',
-            object: 'upload',
-            bytes: 8,
-            created_at: 1700000000,
-            expires_at: 1700003600,
-            filename: 'doc.bin',
-            purpose: 'assistants',
-            status: 'pending',
-            file: null,
-          });
-        }
-        return new Response('unexpected', { status: 500 });
-      },
-    },
-    {
-      orgRef: 'org-1',
-      subjectRef: 'user-1',
-      dataClass: 'customer',
-      grant: 'default-tenancy-grant-must-not-be-used',
-    },
-  );
-
-  await assert.rejects(
-    () =>
-      client.uploads.upload(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]), {
-        filename: 'doc.bin',
-        mimeType: 'application/octet-stream',
-        partSizeBytes: 4,
-        createGrant: 'one-use-create-grant',
-      }).result,
-    (err: unknown) => err instanceof AloreProtocolError && err.code === 'missing_upload_token',
-  );
-
-  assert.equal(requests.length, 1);
-  assert.equal(requests[0]?.method, 'POST');
-  assert.equal(requests[0]?.path, '/ai/v1/uploads');
-  assert.equal(requests[0]?.auth, null);
-  assert.equal(requests[0]?.grant, 'one-use-create-grant');
 });
 
 test('stalled RangeUploadSource.slice() Promise aborts immediately and unwinds on detach, cancel, and AbortSignal', async () => {
@@ -1569,129 +1503,6 @@ test('EphemeralResponse vs StoredResponse compile-time & runtime guards, readOnl
 
 // ---------------------------------------------------------------- P0/P1 Upload Security, Bounded Streaming & Live AIMD
 
-test('createGrant overrides apiKey/tenancy.grant/grantSupplier on POST /uploads and switches to upload_token for parts', async () => {
-  const seenCreateHeaders: Array<{
-    surface: string;
-    grant: string | null;
-    auth: string | null;
-    apiKey: string | null;
-  }> = [];
-  const seenPartHeaders: Array<{
-    surface: string;
-    grant: string | null;
-    auth: string | null;
-  }> = [];
-
-  const makeFetch =
-    (surface: string): typeof globalThis.fetch =>
-    async (url, init) => {
-      const path = new URL(String(url)).pathname;
-      const h = new Headers(init?.headers);
-      if (path === '/ai/v1/uploads') {
-        seenCreateHeaders.push({
-          surface,
-          grant: h.get('x-alore-grant'),
-          auth: h.get('authorization'),
-          apiKey: h.get('x-api-key'),
-        });
-        return Response.json({
-          id: `up-${surface}`,
-          object: 'upload',
-          bytes: 4,
-          created_at: 1,
-          expires_at: 999999,
-          filename: 'doc.pdf',
-          purpose: 'assistants',
-          status: 'pending',
-          x_alore: { upload_token: `tok-${surface}` },
-        });
-      }
-      if (path === `/ai/v1/uploads/up-${surface}/parts`) {
-        seenPartHeaders.push({
-          surface,
-          grant: h.get('x-alore-grant'),
-          auth: h.get('authorization'),
-        });
-        return Response.json({ id: `part-${surface}-1` });
-      }
-      if (path === `/ai/v1/uploads/up-${surface}/complete`) {
-        return Response.json({
-          id: `up-${surface}`,
-          object: 'upload',
-          bytes: 4,
-          created_at: 1,
-          expires_at: 999999,
-          filename: 'doc.pdf',
-          purpose: 'assistants',
-          status: 'completed',
-          file_id: `file-${surface}`,
-        });
-      }
-      return new Response('missing', { status: 404 });
-    };
-
-  // Server client with BOTH apiKey AND tenancy.grant must still send exact createGrant and NO Authorization/X-API-KEY
-  const serverClient = aloreClient(
-    {
-      baseURL: 'https://synthetic.invalid/ai/v1',
-      apiKey: 'sk-server-secret',
-      authMode: 'api-key',
-      minContract: '0.1.0-alpha.1',
-      maxRetries: 0,
-      fetch: makeFetch('server'),
-    },
-    {
-      orgRef: 'org-1',
-      subjectRef: 'user-1',
-      dataClass: 'customer',
-      grant: 'tenancy-grant-must-not-override',
-    },
-  );
-  const serverRes = await serverClient.uploads.upload(new Uint8Array([1, 2, 3, 4]), {
-    filename: 'doc.pdf',
-    mimeType: 'application/pdf',
-    createGrant: 'one-use-create-grant-server',
-  }).result;
-  assert.equal(serverRes.fileId, 'file-server');
-
-  // Browser client with grantSupplier must send exact createGrant on POST /uploads (NOT grantSupplier)
-  const browserClient = aloreBrowserClient(
-    {
-      baseURL: 'https://synthetic.invalid/ai/v1',
-      grantSupplier: () => 'supplier-grant-must-not-override',
-      minContract: '0.1.0-alpha.1',
-      maxRetries: 0,
-      fetch: makeFetch('browser'),
-    },
-    { orgRef: 'org-1', subjectRef: 'user-1', dataClass: 'customer' },
-  );
-  const browserRes = await browserClient.uploads.upload(new Uint8Array([5, 6, 7, 8]), {
-    filename: 'doc.pdf',
-    mimeType: 'application/pdf',
-    createGrant: 'one-use-create-grant-browser',
-  }).result;
-  assert.equal(browserRes.fileId, 'file-browser');
-
-  assert.deepEqual(seenCreateHeaders, [
-    {
-      surface: 'server',
-      grant: 'one-use-create-grant-server',
-      auth: null,
-      apiKey: null,
-    },
-    {
-      surface: 'browser',
-      grant: 'one-use-create-grant-browser',
-      auth: null,
-      apiKey: null,
-    },
-  ]);
-  assert.deepEqual(seenPartHeaders, [
-    { surface: 'server', grant: null, auth: 'Bearer tok-server' },
-    { surface: 'browser', grant: null, auth: 'Bearer tok-browser' },
-  ]);
-});
-
 test('StreamUploadSource uploads sized streams sequentially in O(partSize) without full buffering and caps unsized streams', async () => {
   const timeline: string[] = [];
   const receivedBytes: number[] = [];
@@ -2103,4 +1914,173 @@ test('citations without pages or without a file keep their source', () => {
       }),
     /non-empty file_id/,
   );
+});
+
+/** An in-memory Alore uploads API whose connection the test can drop. */
+function uploadServer(drop: (route: string, answered: boolean) => boolean) {
+  const parts = new Map<number, { id: string; bytes: Uint8Array }>();
+  const log: string[] = [];
+  const auth = new Set<string | null>();
+  let status = 'pending';
+  const upload = () => ({
+    id: 'up-1',
+    object: 'upload',
+    status,
+    bytes: 10,
+    file: status === 'completed' ? { id: 'file-1' } : null,
+    x_alore: {
+      parts: [...parts].map(([number, part]) => ({
+        id: part.id,
+        part_number: number,
+        bytes: part.bytes.length,
+        sha256: sha256Hex(part.bytes),
+      })),
+    },
+  });
+  const fetch: typeof globalThis.fetch = async (url, init) => {
+    const headers = new Headers(init?.headers);
+    const number = Number(headers.get('x-alore-part-number'));
+    const action = new URL(String(url)).pathname.split('/')[5] ?? 'inspect';
+    const route = action === 'parts' ? `part ${number}` : action;
+    log.push(route);
+    auth.add(headers.get('authorization'));
+    if (drop(route, false)) throw new TypeError('Failed to fetch');
+    let body: unknown = upload();
+    if (action === 'parts') {
+      const data = (init?.body as FormData).get('data') as Blob;
+      const known = parts.get(number);
+      const part = known ?? {
+        id: `part-${number}`,
+        bytes: new Uint8Array(await data.arrayBuffer()),
+      };
+      parts.set(number, part);
+      body = { id: part.id };
+    } else if (action === 'complete') {
+      if (status === 'completed') {
+        return Response.json({ status: 409, message: 'Upload is completed' }, { status: 409 });
+      }
+      status = 'completed';
+      body = upload();
+    }
+    if (drop(route, true)) throw new TypeError('Failed to fetch');
+    return Response.json(body);
+  };
+  return { fetch, log, auth, parts };
+}
+
+const TEN_BYTES = new Blob([new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])]);
+const BROWSER = { baseURL: 'https://alore.invalid/ai/v1', minContract: '0.1.0-alpha.1' };
+
+test('uploadFromBrowser survives dropped parts and a lost completion', async () => {
+  const dropped = new Set<string>();
+  const once = (key: string) => !dropped.has(key) && Boolean(dropped.add(key));
+  const server = uploadServer((route, answered) => {
+    if (route === 'part 2' && !answered) return once('part 2 never arrives');
+    if (route === 'part 3' && answered) return once('part 3 arrives, its answer is lost');
+    if (route === 'complete' && answered) return once('completed, the answer is lost');
+    return false;
+  });
+  const { fileId } = await uploadFromBrowser(TEN_BYTES, {
+    ...BROWSER,
+    fetch: server.fetch,
+    concurrency: 1,
+    session: { uploadId: 'up-1', uploadToken: 'utok-1', partSizeBytes: 4 },
+  }).result;
+  assert.equal(fileId, 'file-1');
+  assert.deepEqual([...server.log].sort(), [
+    'complete',
+    'inspect',
+    'inspect',
+    'part 1',
+    'part 2',
+    'part 2',
+    'part 3',
+    'part 3',
+  ]);
+  assert.deepEqual(server.log.slice(-2), ['complete', 'inspect'], 'completion is not repeated');
+  assert.deepEqual([...server.auth], ['Bearer utok-1']);
+});
+
+test('a completion the browser sent twice returns the file', async () => {
+  const server = uploadServer(() => false);
+  const { fileId } = await uploadFromBrowser(TEN_BYTES, {
+    ...BROWSER,
+    fetch: async (url, init) => {
+      if (String(url).endsWith('/complete')) await server.fetch(url, init);
+      return server.fetch(url, init);
+    },
+    session: { uploadId: 'up-1', uploadToken: 'utok-1', partSizeBytes: 4 },
+  }).result;
+  assert.equal(fileId, 'file-1');
+});
+
+test('uploadFromBrowser gives up after offlineTimeoutMs and resumes later from the upload id', async () => {
+  let offline = true;
+  const server = uploadServer((route) => offline && route !== 'inspect' && route !== 'part 1');
+  await assert.rejects(
+    uploadFromBrowser(TEN_BYTES, {
+      ...BROWSER,
+      fetch: server.fetch,
+      concurrency: 1,
+      offlineTimeoutMs: 100,
+      session: { uploadId: 'up-1', uploadToken: 'utok-1', partSizeBytes: 4 },
+    }).result,
+    /Failed to fetch/,
+  );
+
+  offline = false;
+  server.log.length = 0;
+  let refreshes = 0;
+  const { fileId } = await uploadFromBrowser(TEN_BYTES, {
+    ...BROWSER,
+    fetch: server.fetch,
+    session: { uploadId: 'up-1', partSizeBytes: 4 },
+    refreshUploadToken: async () => {
+      refreshes += 1;
+      return 'utok-2';
+    },
+  }).result;
+  assert.equal(fileId, 'file-1');
+  assert.equal(refreshes, 1);
+  assert.deepEqual(server.log.sort(), ['complete', 'inspect', 'part 2', 'part 3']);
+  assert.deepEqual([...server.auth], ['Bearer utok-1', 'Bearer utok-2']);
+});
+
+test('uploadFromBrowser needs a token or a way to get one', () => {
+  assert.throws(
+    () => uploadFromBrowser(TEN_BYTES, { ...BROWSER, session: { uploadId: 'up-1' } }),
+    /uploadToken or refreshUploadToken/,
+  );
+});
+
+test('createForBrowser creates the upload and returns only its token', async () => {
+  const requests: string[] = [];
+  const client = aloreClient(
+    {
+      ...BROWSER,
+      apiKey: 'k',
+      fetch: async (url, init) => {
+        const { pathname } = new URL(String(url));
+        requests.push(`${init?.method} ${pathname}`);
+        return Response.json(
+          pathname.endsWith('/token')
+            ? { upload_id: 'up-1', upload_token: 'utok-1', expires_at: 5, part_size_bytes: 8 }
+            : { id: 'up-1', object: 'upload', status: 'pending' },
+        );
+      },
+    },
+    { orgRef: 'org-1', subjectRef: null, dataClass: 'customer' },
+  );
+  const session = await client.uploads.createForBrowser({
+    filename: 'a.pdf',
+    mimeType: 'application/pdf',
+    bytes: 10,
+  });
+  assert.deepEqual(session, {
+    uploadId: 'up-1',
+    uploadToken: 'utok-1',
+    expiresAt: 5,
+    partSizeBytes: 8,
+  });
+  assert.deepEqual(requests, ['POST /ai/v1/uploads', 'POST /ai/v1/uploads/up-1/token']);
 });

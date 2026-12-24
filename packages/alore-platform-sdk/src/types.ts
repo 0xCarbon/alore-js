@@ -369,6 +369,22 @@ export interface UploadSession {
   };
 }
 
+export interface BrowserUploadRequest {
+  filename: string;
+  mimeType: string;
+  bytes: number;
+  purpose?: ResumableUploadOptions['purpose'];
+}
+
+/** What a backend hands to its user's browser. It gives access to this upload only. */
+export interface BrowserUploadSession {
+  uploadId: string;
+  uploadToken: string;
+  /** Unix seconds. */
+  expiresAt: number;
+  partSizeBytes: number;
+}
+
 export interface ResumableUploadOptions {
   filename: string;
   mimeType: string;
@@ -383,17 +399,21 @@ export interface ResumableUploadOptions {
   idempotencyKey?: string;
   /** Optional abort signal (interrupts local I/O only; call `cancel()` for remote abort). */
   signal?: AbortSignal;
-  /** Optional one-use create grant redeemed on `POST /uploads` for `x_alore.upload_token`. */
-  createGrant?: string;
-  /** Optional upload-token refresh callback invoked when an upload-scoped credential expires. */
+  /** Token for this upload only, from `uploads.createForBrowser()` or `uploads.issueToken()`. */
+  uploadToken?: string;
+  /** Get a new token from your backend: when the current one expires, or after a page reload. */
   refreshUploadToken?: (uploadId: string) => Promise<string>;
   /**
    * Maximum bytes buffered in memory when uploading an unsized one-shot `StreamUploadSource`
    * (default: 64 MiB). Sized streams upload sequentially in `O(partSizeBytes)` without full buffering.
    */
   maxStreamBufferBytes?: number;
-  /** Maximum retries for individual numbered parts on transient 429/503 errors (default: 3). */
+  /** Retries of one request that Alore answered with a transient error (default: 3). */
   partMaxRetries?: number;
+  /** How long to keep trying while the connection is down (default: 5 minutes). */
+  offlineTimeoutMs?: number;
+  /** Give up on one part request after this long and send it again (default: 5 minutes). */
+  partTimeoutMs?: number;
   /** Optional progress callback. */
   onProgress?: (progress: {
     uploadId: string;
@@ -947,6 +967,13 @@ export interface AloreClient {
   };
   uploads: {
     inspect(uploadId: string, opts?: AloreRequestOptions): Promise<UploadSession>;
+    /** Create an upload for a browser to send with `uploadFromBrowser()`. */
+    createForBrowser(
+      req: BrowserUploadRequest,
+      opts?: AloreWriteOptions,
+    ): Promise<BrowserUploadSession>;
+    /** Renew the token of a pending upload. Check first that the user may still send it. */
+    issueToken(uploadId: string, opts?: AloreRequestOptions): Promise<BrowserUploadSession>;
     upload(source: UploadSource, opts: ResumableUploadOptions): ResumableUploadHandle;
   };
   vectorStores: {
