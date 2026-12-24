@@ -1,9 +1,10 @@
 # Route source for the contract: every route the Alore AI router serves under /ai/v1.
 # Fields: method, path, class, family, upstream_openai, and stub_returns (stubs only).
 # class: openai | x-alore-live | legacy-replaced | legacy-kept | stub
-# Synced against Alore 1ed21f66 router (backend/modules/ai/src/router.rs).
+# Synced against Alore 5d47d2bf4 router (backend/modules/ai/src/router.rs).
 # Path parameters follow the router, not the upstream spec; matching ignores parameter names.
 routes:
+  - { method: GET, path: '/ai/v1/meta', class: x-alore-live, family: meta, upstream_openai: false }
   - {
       method: POST,
       path: '/ai/v1/orgs',
@@ -703,5 +704,54 @@ routes:
       path: '/ai/v1/vector_stores/{vector_store_id}/files/{file_id}/pages',
       class: legacy-replaced,
       family: vector-stores,
+      upstream_openai: false,
+    }
+  - {
+      method: PUT,
+      path: '/ai/v1/decisions/tasks',
+      class: x-alore-live,
+      family: decisions,
+      upstream_openai: false,
+    }
+  - {
+      method: DELETE,
+      path: '/ai/v1/decisions/tasks/{task_id}',
+      class: x-alore-live,
+      family: decisions,
+      upstream_openai: false,
+    }
+  - {
+      method: POST,
+      path: '/ai/v1/search',
+      class: x-alore-live,
+      family: vector-stores,
+      upstream_openai: false,
+    }
+  - {
+      method: GET,
+      path: '/ai/v1/uploads/{upload_id}',
+      class: x-alore-live,
+      family: files,
+      upstream_openai: false,
+    }
+  - {
+      method: POST,
+      path: '/ai/v1/uploads/{upload_id}/claim',
+      class: x-alore-live,
+      family: files,
+      upstream_openai: false,
+    }
+  - {
+      method: GET,
+      path: '/ai/v1/responses/{id}/events',
+      class: x-alore-live,
+      family: responses,
+      upstream_openai: false,
+    }
+  - {
+      method: POST,
+      path: '/ai/v1/conversations/{conversation_id}/persist',
+      class: x-alore-live,
+      family: conversations,
       upstream_openai: false,
     }

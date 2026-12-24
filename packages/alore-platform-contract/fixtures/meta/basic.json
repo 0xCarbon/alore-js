@@ -3,6 +3,6 @@
   "valid": true,
   "instance": {
     "contract": "0.1.0-alpha.0",
-    "features": []
+    "features": {}
   }
 }

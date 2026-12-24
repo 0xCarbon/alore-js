@@ -3,6 +3,7 @@
   "valid": true,
   "instance": {
     "contract": "0.1.0",
-    "features": ["files.status", "conversations.fork"]
+    "features": { "files.status": 1, "conversations.fork": 1 },
+    "etag": "W/\"0123456789abcdef\""
   }
 }

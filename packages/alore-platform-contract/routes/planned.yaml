@@ -4,7 +4,6 @@
 # marks its status. Otherwise the overlay defines the route under the x-alore tag, and only
 # because upstream has no equivalent.
 routes:
-  - { method: GET, path: '/ai/v1/meta', family: meta, upstream_openai: false }
   - {
       method: GET,
       path: '/ai/v1/files/{file_id}/pages/{page}',
@@ -18,9 +17,6 @@ routes:
       family: files,
       upstream_openai: false,
     }
-  - { method: GET, path: '/ai/v1/uploads/{upload_id}', family: files, upstream_openai: false }
-  - { method: GET, path: '/ai/v1/responses/{id}/events', family: responses, upstream_openai: false }
-  - { method: POST, path: '/ai/v1/search', family: vector-stores, upstream_openai: false }
   - {
       method: GET,
       path: '/ai/v1/conversations/{conversation_id}/vector_stores',

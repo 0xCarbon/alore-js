@@ -35,7 +35,7 @@ test('meta() validates minContract and caches once per process unless refreshed'
 
   const first = await client.meta();
   assert.equal(first.contract, CONTRACT_VERSION);
-  assert.deepEqual(first.features, ['files.status']);
+  assert.deepEqual(first.features, { 'files.status': 1 });
   assert.equal(fake.requests.length, 1);
 
   // Second call in the same process uses cached result
@@ -320,7 +320,7 @@ test('extension helpers route through OpenAI generic post/get/delete with tenanc
       return { status: 204 };
     }
     if (req.method === 'GET' && req.path === '/ai/v1/decisions/tasks') {
-      return { status: 200, body: { tasks: [{ id: 'flow.agent@1' }] } };
+      return { status: 200, body: { object: 'list', data: [{ id: 'flow.agent@1' }] } };
     }
     if (req.method === 'POST' && req.path === '/ai/v1/jobs') {
       return { status: 200, body: { id: 'job-9', type: 'ocr', class: 'batch', status: 'queued' } };
@@ -331,7 +331,12 @@ test('extension helpers route through OpenAI generic post/get/delete with tenanc
     if (req.method === 'POST' && req.path === '/ai/v1/search') {
       return {
         status: 200,
-        body: { hits: [{ file_id: 'f-1', score: 0.88, text: 'excerpt', page: 2 }] },
+        body: {
+          data: [{ vector_store_id: 'vs-1', file_id: 'f-1', score: 0.88, content: [], pages: [2] }],
+          has_more: false,
+          next_page: null,
+          rerank_status: { state: 'full' },
+        },
       };
     }
     if (req.method === 'POST' && req.path === '/ai/v1/ocr') {
@@ -421,9 +426,13 @@ test('extension helpers route through OpenAI generic post/get/delete with tenanc
     { idempotencyKey: 'dec-key-1' },
   );
   assert.equal(decision.choice, 'route_a');
-  await client.decisions.feedback('dec-1', 'route_b');
+  await client.decisions.feedback('dec-1', { outcome: 'corrected', correctedChoice: 'route_b' });
+  assert.deepEqual(
+    stub.requests.find((r) => r.path === '/ai/v1/decisions/dec-1/feedback')?.jsonBody,
+    { outcome: 'corrected', corrected_choice: 'route_b' },
+  );
   const tasks = await client.decisions.tasks();
-  assert.equal(tasks.tasks[0]?.id, 'flow.agent@1');
+  assert.equal(tasks.data[0]?.id, 'flow.agent@1');
 
   const submitted = await client.jobs.submit(
     { type: 'ocr', class: 'batch', input_ref: { file_id: 'f-1' } },
@@ -436,8 +445,14 @@ test('extension helpers route through OpenAI generic post/get/delete with tenanc
     /idempotencyKey/,
   );
 
-  const search = await client.search({ vector_store_ids: ['vs-1'], query: 'deadline', k: 5 });
-  assert.equal(search.hits[0]?.file_id, 'f-1');
+  const search = await client.search({
+    vector_store_ids: ['vs-1'],
+    query: 'deadline',
+    max_num_results: 5,
+  });
+  assert.equal(search.data[0]?.file_id, 'f-1');
+  assert.deepEqual(search.data[0]?.pages, [2]);
+  assert.deepEqual(search.rerank_status, { state: 'full' });
 
   const ocr = await client.ocr({ file_id: 'f-1' }, { idempotencyKey: 'ocr-key-1' });
   assert.equal(ocr.pages[0]?.text, 'page 1');

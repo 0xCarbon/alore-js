@@ -49,7 +49,7 @@ test('a deliberately wrong fixture fails validation', () => {
   };
   assert.throws(() => model.assertSchema('problem.schema.json', wrong), ContractViolationError);
   assert.throws(
-    () => model.assertSchema('meta.schema.json', { contract: 'one', features: [] }),
+    () => model.assertSchema('meta.schema.json', { contract: 'one', features: {} }),
     ContractViolationError,
   );
   assert.throws(
@@ -113,7 +113,7 @@ test('the served meta contract is the package version', async () => {
 test('meta lists the features the fake was started with', async () => {
   const { baseURL } = await started({ features: ['files.status', 'conversations.fork'] });
   const res = await call(baseURL, 'GET', '/meta');
-  assert.deepEqual(res.json.features, ['files.status', 'conversations.fork']);
+  assert.deepEqual(res.json.features, { 'files.status': 1, 'conversations.fork': 1 });
   assert.equal(res.headers.get('content-type'), 'application/json');
 });
 
@@ -458,7 +458,7 @@ test('the CLI serves the fake on loopback and stops on SIGTERM', async () => {
     const [, baseURL] = /^listening (\S+)/.exec(line);
     assert.match(baseURL, /^http:\/\/127\.0\.0\.1:\d+\/ai\/v1$/);
     const res = await call(baseURL, 'GET', '/meta');
-    assert.deepEqual(res.json.features, ['files.status']);
+    assert.deepEqual(res.json.features, { 'files.status': 1 });
   } finally {
     child.kill('SIGTERM');
   }

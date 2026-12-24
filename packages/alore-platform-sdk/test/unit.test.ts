@@ -34,6 +34,7 @@ import {
   deriveDataClass,
   deriveIdempotencyKey,
   generateIdempotencyKey,
+  hasFeature,
   isAloreProblem,
   problemToError,
   resetMetaCache,
@@ -162,7 +163,7 @@ test('deriveDataClass maps every DataSource conservatively', () => {
 test('authMode supports bearer (default) and api-key (pre-INC-120 X-API-KEY transition)', async () => {
   const stub = await startStubServer(() => ({
     status: 200,
-    body: { contract: '0.1.0-alpha.0', features: [] },
+    body: { contract: '0.1.0-alpha.0', features: {} },
   }));
 
   resetMetaCache();
@@ -543,7 +544,7 @@ test('verifyWebhook rejects NaN, negative, or non-finite toleranceSeconds and no
 test('defaultHeaders and per-request headers cannot spoof or override tenancy headers', async () => {
   const stub = await startStubServer(() => ({
     status: 200,
-    body: { contract: '0.1.0-alpha.0', features: [] },
+    body: { contract: '0.1.0-alpha.0', features: {} },
   }));
 
   resetMetaCache();
@@ -647,4 +648,52 @@ test('alore-js-09: @alore/platform-sdk stays auth-free and delegates OpenAI surf
     { orgRef: 'org-1', subjectRef: null, dataClass: 'synthetic' },
   );
   assert.ok(client.openai instanceof OpenAI);
+});
+
+test('a failed response keeps its HTTP status whatever its body looks like', async () => {
+  const bodies: [number, string, string, string][] = [
+    [
+      404,
+      '{"status":404,"timestamp":1,"message":"Resource not found."}',
+      'AloreNotFoundError',
+      'Resource not found.',
+    ],
+    [400, '{"error":{"code":"bad","message":"No."}}', 'AloreInvalidRequestError', 'No.'],
+    [
+      401,
+      '{"status":401,"message":"Upload token expired."}',
+      'AloreInvalidRequestError',
+      'Upload token expired.',
+    ],
+    [502, '<html>Bad gateway</html>', 'AloreUnavailableError', '<html>Bad gateway</html>'],
+    [503, '', 'AloreUnavailableError', 'Service unavailable'],
+  ];
+  for (const [status, body, name, message] of bodies) {
+    const client = aloreClient(
+      {
+        baseURL: 'https://alore.invalid/ai/v1',
+        apiKey: 'k',
+        minContract: '0.1.0-alpha.0',
+        maxRetries: 0,
+        fetch: async () => new Response(body, { status, headers: { 'retry-after': '3' } }),
+      },
+      { orgRef: null, subjectRef: null, dataClass: 'synthetic' },
+    );
+    await assert.rejects(client.uploads.inspect('u'), (error: unknown) => {
+      assert.ok(error instanceof AloreProblemError);
+      assert.equal(error.status, status);
+      assert.equal(error.name, name);
+      assert.equal(error.detail, message);
+      assert.equal(error.retryAfterMs, 3000);
+      return true;
+    });
+  }
+});
+
+test('hasFeature compares revisions', () => {
+  const meta = { contract: '0.1.0', features: { 'search.aggregate': 2 } };
+  assert.equal(hasFeature(meta, 'search.aggregate'), true);
+  assert.equal(hasFeature(meta, 'search.aggregate@2'), true);
+  assert.equal(hasFeature(meta, 'search.aggregate@3'), false);
+  assert.equal(hasFeature(meta, 'toString'), false);
 });

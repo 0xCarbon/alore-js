@@ -317,12 +317,12 @@ export function aloreBrowserClient(
         cachedMeta.epoch === currentEpoch &&
         now < cachedMeta.expiresAt
       ) {
-        return { contract: cachedMeta.meta.contract, features: [...cachedMeta.meta.features] };
+        return { contract: cachedMeta.meta.contract, features: { ...cachedMeta.meta.features } };
       }
 
       if (!opts?.refresh && inflightMeta && inflightMeta.epoch === currentEpoch) {
         const resolved = await inflightMeta.promise;
-        return { contract: resolved.contract, features: [...resolved.features] };
+        return { contract: resolved.contract, features: { ...resolved.features } };
       }
 
       const requestEpoch = currentEpoch;
@@ -343,7 +343,7 @@ export function aloreBrowserClient(
         }
         assertAloreMeta(res);
         assertCompatibleContract(res.contract, cfg.minContract, cfg.maxContract);
-        const snapshot: AloreMeta = { contract: res.contract, features: [...res.features] };
+        const snapshot: AloreMeta = { contract: res.contract, features: { ...res.features } };
 
         if (getMetaCacheEpoch() === requestEpoch) {
           const etag = response.headers.get('alore-features-etag')?.trim() ?? observedFeaturesEtag;
@@ -363,7 +363,7 @@ export function aloreBrowserClient(
 
       try {
         const snapshot = await fetchMeta;
-        return { contract: snapshot.contract, features: [...snapshot.features] };
+        return { contract: snapshot.contract, features: { ...snapshot.features } };
       } finally {
         if (inflightMeta?.promise === fetchMeta) {
           inflightMeta = null;
