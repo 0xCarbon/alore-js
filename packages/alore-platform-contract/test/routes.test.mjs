@@ -1,4 +1,4 @@
-// 4. All 91 served routes appear in openapi.yaml with an x-status, and the counts match.
+// 4. All served routes appear in openapi.yaml with an x-status, and the counts match.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
@@ -19,7 +19,7 @@ const find = (route) =>
 const count = (list, pick) =>
   list.reduce((acc, r) => ({ ...acc, [pick(r)]: (acc[pick(r)] ?? 0) + 1 }), {});
 
-test('routes/served.yaml has no duplicates and classifies every Alore 1ed21f66 route', () => {
+test('routes/served.yaml has no duplicates and classifies every route of the Alore router', () => {
   const keys = routes.served.map((r) => `${r.method} ${canonPath(r.path)}`);
   assert.equal(new Set(keys).size, routes.served.length, 'no duplicate served route');
   const plannedKeys = routes.planned.map((r) => `${r.method} ${canonPath(r.path)}`);
@@ -31,14 +31,18 @@ test('routes/served.yaml has no duplicates and classifies every Alore 1ed21f66 r
     count(routes.served, (r) => r.class),
     {
       openai: 37,
-      'x-alore-live': 20,
+      'x-alore-live': 28,
       'legacy-replaced': 3,
       'legacy-kept': 25,
       stub: 17,
     },
   );
-  // Newly synced Alore 1ed21f66 router endpoints must be classified as served live
   for (const mounted of [
+    'GET /ai/v1/meta',
+    'POST /ai/v1/search',
+    'GET /ai/v1/uploads/{}',
+    'GET /ai/v1/responses/{}/events',
+    'POST /ai/v1/conversations/{}/persist',
     'POST /ai/v1/orgs',
     'GET /ai/v1/orgs',
     'GET /ai/v1/orgs/{}',
@@ -77,7 +81,7 @@ test('x-status counts match the class counts', () => {
   const served = routes.served.map(find);
   assert.deepEqual(
     count(served, (op) => op['x-status']),
-    { live: 82, stub: 17, 'legacy-replaced': 3 },
+    { live: 90, stub: 17, 'legacy-replaced': 3 },
   );
   assert.equal(
     routes.served.filter((r) => r.class === 'legacy-kept' && find(r)['x-status'] === 'live').length,
@@ -131,13 +135,7 @@ test('the fine-tuning stubs are the upstream operations under a router spelling'
 
 test('the planned list covers upcoming endpoints and deliberately omits GET /realtime', () => {
   const plannedKeys = new Set(routes.planned.map((r) => `${r.method} ${canonPath(r.path)}`));
-  for (const expected of [
-    'GET /ai/v1/meta',
-    'GET /ai/v1/uploads/{}',
-    'GET /ai/v1/responses/{}/events',
-    'POST /ai/v1/search',
-    'GET /ai/v1/files/{}/pages/{}',
-  ]) {
+  for (const expected of ['POST /ai/v1/files/register', 'GET /ai/v1/files/{}/pages/{}']) {
     assert.ok(plannedKeys.has(expected), `${expected} must be in planned.yaml`);
   }
   assert.ok(!routes.planned.some((r) => /realtime/.test(r.path)));

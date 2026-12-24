@@ -65,7 +65,8 @@ const clone = (v) => structuredClone(v);
 
 /**
  * @param {object} [options]
- * @param {string[]} [options.features] what GET /meta lists; `x_alore` is emitted when the feature
+ * @param {string[]} [options.features] what GET /meta lists, as `name` (revision 1) or `name@revision`;
+ *   `x_alore` is emitted when the feature
  *   the contract gates it with is on
  * @param {string} [options.now] ISO start of the fake clock; it moves only with `advance(ms)`
  * @param {'fixed'|'wall'|(() => number)} [options.webhookClock] where `webhook-timestamp` comes from:
@@ -101,19 +102,27 @@ export function createFake(options = {}) {
   // The served contract is the package version, so the fixture cannot drift behind a release.
   const metaBody = overrides.meta
     ? clone(overrides.meta)
-    : { ...clone(basicMeta), contract: model.version, features: [...features] };
-  const featuresEtag = `"${createHash('sha256')
-    .update([...metaBody.features].sort().join(','))
+    : {
+        ...clone(basicMeta),
+        contract: model.version,
+        features: Object.fromEntries(
+          features.map((feature) => {
+            const [name, revision = '1'] = feature.split('@');
+            return [name, Number(revision)];
+          }),
+        ),
+      };
+  model.assertSchema('meta.schema.json', metaBody);
+  const enabledFeatures = new Map(Object.entries(metaBody.features));
+  const featuresEtag = `W/"${createHash('sha256')
+    .update(JSON.stringify([...enabledFeatures].sort()))
     .digest('hex')
     .slice(0, 16)}"`;
-  const enabledFeatureSet = new Set(metaBody.features);
+  metaBody.etag = featuresEtag;
+  // Alore refuses a requirement without a revision, so the fake does too.
   const hasRequiredFeature = (spec) => {
-    const trimmed = spec.trim();
-    if (!trimmed) return true;
-    if (enabledFeatureSet.has(trimmed)) return true;
-    const at = trimmed.indexOf('@');
-    if (at > 0 && enabledFeatureSet.has(trimmed.slice(0, at))) return true;
-    return false;
+    const [name, revision] = spec.split('@');
+    return Number(revision) >= 1 && enabledFeatures.get(name) >= Number(revision);
   };
   const problemTypes = model.doc.components.schemas.AloreProblem.properties.type.enum;
   const problems = Object.fromEntries(
@@ -122,7 +131,6 @@ export function createFake(options = {}) {
       overrides.problems?.[type] ?? model.fixtures[`errors/${type}.json`].instance,
     ]),
   );
-  model.assertSchema('meta.schema.json', metaBody);
   for (const [type, instance] of Object.entries(problems)) {
     model.assertSchema('problem.schema.json', instance);
     if (instance.type !== type) throw new ContractViolationError(`problem fixture ${type}`, []);
