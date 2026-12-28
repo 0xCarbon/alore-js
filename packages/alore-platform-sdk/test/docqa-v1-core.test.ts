@@ -110,7 +110,11 @@ test('per-operation retry policy: read-only search POST retries 503; 409, create
               'retry-after-ms': '1',
             });
           }
-          return Response.json({ hits: [{ file_id: 'f-1', score: 0.9, text: 'ok' }] });
+          return Response.json({
+            data: [{ vector_store_id: 'vs-1', file_id: 'f-1', score: 0.9, content: [] }],
+            has_more: false,
+            next_page: null,
+          });
         }
         if (path === '/ai/v1/jobs') {
           counts.conflict409 += 1;
@@ -146,7 +150,7 @@ test('per-operation retry policy: read-only search POST retries 503; 409, create
   assert.equal(counts.vsSearch, 2);
 
   const aggregated = await client.search({ vector_store_ids: ['vs-1'], query: 'contract' });
-  assert.equal(aggregated.hits[0]?.file_id, 'f-1');
+  assert.equal(aggregated.data[0]?.file_id, 'f-1');
   assert.equal(counts.aggregateSearch, 2);
 
   // HTTP 409 MUST NEVER retry even with Idempotency-Key
@@ -387,7 +391,7 @@ test('per-client expiring /meta cache isolates orgs/credentials, respects ETag r
   resetMetaCache();
   const fetchCounts = { a: 0, b: 0 };
   let etag = '"v1"';
-  let orgAlphaFeatures = ['feature-a-v1'];
+  let orgAlphaFeatures: Record<string, number> = { 'feature-a': 1 };
 
   function makeClient(org: 'a' | 'b') {
     return aloreClient(
@@ -401,7 +405,7 @@ test('per-client expiring /meta cache isolates orgs/credentials, respects ETag r
           const path = new URL(String(url)).pathname;
           if (path.endsWith('/meta')) {
             fetchCounts[org] += 1;
-            const features = org === 'a' ? orgAlphaFeatures : ['feature-b'];
+            const features = org === 'a' ? orgAlphaFeatures : { 'feature-b': 1 };
             return new Response(JSON.stringify({ contract: '0.1.0-alpha.1', features }), {
               status: 200,
               headers: {
@@ -444,16 +448,16 @@ test('per-client expiring /meta cache isolates orgs/credentials, respects ETag r
   // Exact replay_sdk_boundary.mjs regression check: client B MUST NOT see client A's cached features!
   const firstA = await a.meta();
   const firstB = await b.meta();
-  assert.deepEqual(firstA.features, ['feature-a-v1']);
-  assert.deepEqual(firstB.features, ['feature-b']);
+  assert.deepEqual(firstA.features, { 'feature-a': 1 });
+  assert.deepEqual(firstB.features, { 'feature-b': 1 });
   assert.deepEqual(fetchCounts, { a: 1, b: 1 });
 
   // Passive Alore-Features-ETag change invalidates client A's cache automatically
   etag = '"v2"';
-  orgAlphaFeatures = ['feature-a-v2'];
+  orgAlphaFeatures = { 'feature-a': 2 };
   await a.files.retrieve('f-1'); // observes new ETag
   const refreshedA = await a.meta();
-  assert.deepEqual(refreshedA.features, ['feature-a-v2']);
+  assert.deepEqual(refreshedA.features, { 'feature-a': 2 });
   assert.equal(fetchCounts.a, 2);
 
   // Passive Alore-Contract breaking 0.minor rejects immediately with AloreContractVersionError
@@ -496,7 +500,7 @@ test('browser client enforces grant-supplier-only (no static apiKey) and worker 
         const h = new Headers(init?.headers);
         seenAuth = h.get('authorization');
         seenGrant = h.get('x-alore-grant');
-        return Response.json({ contract: '0.1.0-alpha.1', features: [] });
+        return Response.json({ contract: '0.1.0-alpha.1', features: {} });
       },
     },
     { orgRef: 'org-1', subjectRef: 'user-1', dataClass: 'customer' },
@@ -729,7 +733,7 @@ test('browser.meta() caches per-client with TTL, invalidates on ETag/resetMetaCa
             return Response.json({ contract: '0.1.0-alpha.1', features: 'not-an-array' });
           }
           return new Response(
-            JSON.stringify({ contract: '0.1.0-alpha.1', features: [`etag-${currentEtag}`] }),
+            JSON.stringify({ contract: '0.1.0-alpha.1', features: { [`etag-${currentEtag}`]: 1 } }),
             {
               status: 200,
               headers: {
@@ -755,21 +759,21 @@ test('browser.meta() caches per-client with TTL, invalidates on ETag/resetMetaCa
   const m1 = await browser.meta();
   const m2 = await browser.meta();
   assert.equal(metaFetches, 1);
-  assert.deepEqual(m1.features, ['etag-v1']);
-  assert.deepEqual(m2.features, ['etag-v1']);
+  assert.deepEqual(m1.features, { 'etag-v1': 1 });
+  assert.deepEqual(m2.features, { 'etag-v1': 1 });
 
   // Passive ETag change on another endpoint invalidates browser meta cache
   currentEtag = 'v2';
   await browser.files.retrieve('f-1');
   const m3 = await browser.meta();
   assert.equal(metaFetches, 2);
-  assert.deepEqual(m3.features, ['etag-v2']);
+  assert.deepEqual(m3.features, { 'etag-v2': 1 });
 
   // Epoch-based resetMetaCache() invalidates browser cache without retaining references
   resetMetaCache();
   const m4 = await browser.meta();
   assert.equal(metaFetches, 3);
-  assert.deepEqual(m4.features, ['etag-v2']);
+  assert.deepEqual(m4.features, { 'etag-v2': 1 });
 
   // Malformed features rejected by assertAloreMeta
   malformedMeta = true;

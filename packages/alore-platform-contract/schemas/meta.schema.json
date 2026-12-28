@@ -12,10 +12,15 @@
       "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-[0-9A-Za-z.-]+)?$"
     },
     "features": {
-      "description": "Negotiated feature names that are on for this client.",
-      "type": "array",
-      "uniqueItems": true,
-      "items": { "type": "string", "minLength": 1 }
+      "description": "Features that are on for this client, each with the revision served.",
+      "type": "object",
+      "propertyNames": { "pattern": "^[A-Za-z0-9._-]{1,64}$" },
+      "additionalProperties": { "type": "integer", "minimum": 1 }
+    },
+    "etag": {
+      "description": "Weak ETag of the contract and features; the same value as Alore-Features-ETag.",
+      "type": "string",
+      "minLength": 1
     }
   }
 }

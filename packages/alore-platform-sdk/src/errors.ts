@@ -242,63 +242,52 @@ export function problemToError(problem: AloreProblem, headers?: HeaderBag): Alor
   }
 }
 
+const STATUS_PROBLEMS: Record<number, [AloreProblemType, string]> = {
+  404: ['not_found', 'Not found'],
+  409: ['conflict', 'Conflict'],
+  413: ['payload_too_large', 'Payload too large'],
+  415: ['unsupported_media_type', 'Unsupported media type'],
+  429: ['rate_limited', 'Rate limited'],
+  501: ['not_implemented', 'Not implemented'],
+};
+
 /**
- * Transition adapter for legacy Rust `from_url.rs` plain JSON errors
- * (`{"error":{"code":"...","message":"..."}}`) before RFC 9457 migration completes.
+ * Build the typed error for a failed response whose body is not RFC 9457 problem+json. Most Alore
+ * routes answer `{status, timestamp, message}`, some `{error: {code, message}}`, and a proxy may
+ * answer HTML. The HTTP status is always kept: token refresh, retries and 404 handling need it.
  */
-export function adaptLegacyFromUrlError(
+export function errorFromPlainResponse(
   status: number,
-  body: unknown,
+  bodyText: string,
   headers?: HeaderBag,
   instance?: string,
-): AloreProblemError | null {
-  if (!isPlainRecord(body) || !isPlainRecord(body.error)) return null;
-  const { code, message } = body.error;
-  if (typeof code !== 'string' || typeof message !== 'string') return null;
-
-  let problemType: AloreProblemType;
-  let title: string;
-  if (status === 409 || code === 'idempotency_key_conflict') {
-    problemType = 'conflict';
-    title = 'Conflict';
-  } else if (status === 413 || code === 'file_too_large') {
-    problemType = 'payload_too_large';
-    title = 'Payload too large';
-  } else if (status === 415) {
-    problemType = 'unsupported_media_type';
-    title = 'Unsupported media type';
-  } else if (status === 404) {
-    problemType = 'not_found';
-    title = 'Not found';
-  } else if (status === 429) {
-    problemType = 'rate_limited';
-    title = 'Rate limited';
-  } else if (status === 501) {
-    problemType = 'not_implemented';
-    title = 'Not implemented';
-  } else if (status >= 500 || code === 'fetch_failed') {
-    problemType = 'unavailable';
-    title = 'Service unavailable';
-  } else {
-    problemType = 'invalid_request';
-    title = 'Invalid request';
+): AloreProblemError {
+  let body: unknown = null;
+  try {
+    body = JSON.parse(bodyText);
+  } catch {
+    // Not JSON: the text itself is the message.
   }
-
-  const normalizedStatus =
-    Number.isInteger(status) && status >= 400 && status <= 599 ? status : 400;
+  const source = isPlainRecord(body) && isPlainRecord(body.error) ? body.error : body;
+  let message = bodyText.slice(0, 200);
+  let code = `http_${status}`;
+  if (isPlainRecord(source)) {
+    if (typeof source.message === 'string') message = source.message;
+    if (typeof source.code === 'string') code = source.code;
+  }
+  const [type, title] =
+    STATUS_PROBLEMS[status] ??
+    (status >= 500
+      ? ['unavailable', 'Service unavailable']
+      : ['invalid_request', 'Request failed']);
   return problemToError(
     {
-      type: problemType,
+      type,
       title,
-      status: normalizedStatus,
-      detail: message,
+      status,
+      detail: message || title,
       ...(instance ? { instance } : {}),
-      error: {
-        type: problemType,
-        message,
-        code,
-        param: null,
-      },
+      error: { type, message: message || title, code, param: null },
     },
     headers,
   );

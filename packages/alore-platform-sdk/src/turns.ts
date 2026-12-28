@@ -7,6 +7,8 @@ import type {
   NormalizedCitation,
   RawFileCitationAnnotation,
   ResolveFileFn,
+  SearchHit,
+  SearchResponse,
   SSEFrame,
   StreamTurnRequest,
   TurnHandle,
@@ -968,6 +970,29 @@ export function decodeVectorStoreSearchPage(raw: unknown): VectorStoreSearchPage
     ...(isPlainObject(raw.degraded) ? { degraded: raw.degraded } : {}),
     ...(isPlainObject(raw.coverage) ? { coverage: raw.coverage } : {}),
     ...(typeof raw.generation === 'number' ? { generation: raw.generation } : {}),
+  };
+}
+
+/** Decode a `POST /search` page: the single-store page plus what identifies each source. */
+export function decodeSearchResponse(raw: unknown): SearchResponse {
+  const page = decodeVectorStoreSearchPage(raw);
+  const envelope = raw as Record<string, unknown> & { data: Record<string, unknown>[] };
+  return {
+    ...page,
+    data: page.data.map((item, index) => {
+      const hit = envelope.data[index]!;
+      if (typeof hit.vector_store_id !== 'string') {
+        throw new AloreProtocolError(
+          'invalid_search_item',
+          `Search result[${index}] must carry its vector_store_id.`,
+        );
+      }
+      return { ...hit, ...item } as SearchHit;
+    }),
+    ...(isPlainObject(envelope.rerank_status)
+      ? { rerank_status: envelope.rerank_status as SearchResponse['rerank_status'] }
+      : {}),
+    ...(typeof envelope.rr_top1 === 'number' ? { rr_top1: envelope.rr_top1 } : {}),
   };
 }
 

@@ -199,7 +199,8 @@ export interface FileWaitForOptions {
 
 export interface AloreMeta {
   contract: string;
-  features: string[];
+  /** Enabled capabilities and the revision served, for example `{ 'search.aggregate': 1 }`. */
+  features: Record<string, number>;
 }
 
 export const ALORE_PROBLEM_TYPES = [
@@ -412,33 +413,40 @@ export interface ResumableUploadHandle {
   cancel(): Promise<void>;
 }
 
-export interface SearchRequest {
-  vector_store_ids: readonly string[];
-  query: string;
-  mode?: 'hybrid' | 'vector' | 'keyword';
-  rerank?: boolean;
-  facets?: Record<string, unknown>;
+export interface SearchSource {
+  vector_store_id: string;
+  source_id?: string;
+  label?: string;
   filters?: Record<string, unknown>;
-  k?: number;
+  max_num_results?: number;
 }
 
-export interface SearchHit {
-  file_id: string;
-  vector_store_id?: string;
-  occurrence_id?: string;
-  chunk_id?: string;
-  score: number;
-  text: string;
-  page?: number;
-  metadata?: Record<string, unknown>;
+/** `POST /search` over several stores: name them in `vector_store_ids` or, with options, `sources`. */
+export interface SearchRequest {
+  query: string | readonly string[];
+  vector_store_ids?: readonly string[];
+  sources?: readonly SearchSource[];
+  filters?: Record<string, unknown>;
+  max_num_results?: number;
+  ranking_options?: Record<string, unknown>;
+  after?: string;
 }
 
-export interface SearchResponse {
-  hits: SearchHit[];
-  has_more?: boolean;
-  next_page?: string | null;
-  degraded?: { semantic_unavailable?: boolean };
-  coverage?: Record<string, unknown>;
+export interface SearchHit extends VectorStoreSearchResultItem {
+  vector_store_id: string;
+  source_id?: string;
+  label?: string;
+  chunk_index: number;
+  /** One-based pages; absent when the source has no pages. */
+  pages?: number[];
+  fused_rank: number;
+  rr_score?: number;
+}
+
+export interface SearchResponse extends Omit<VectorStoreSearchPage, 'data'> {
+  data: SearchHit[];
+  rerank_status?: { state: string; scored?: number; total?: number };
+  rr_top1?: number;
 }
 
 export interface VectorStoreSearchContentPart {
@@ -506,27 +514,69 @@ export type DecisionChoiceOption<C extends string = string> = C | { id: C; label
 export interface DecisionRequest<C extends string = string> {
   task: string;
   input: unknown;
-  choices: readonly DecisionChoiceOption<C>[];
-  metadata?: Record<string, unknown>;
+  /** Only for a task whose choices come from the caller. */
+  choices?: readonly DecisionChoiceOption<C>[];
+  /** The same per question, for a task with several questions. */
+  question_choices?: Record<string, readonly DecisionChoiceOption[]>;
+  context?: unknown;
+}
+
+export interface DecisionAlternative<C extends string = string> {
+  choice: C;
+  confidence: number;
+}
+
+export interface DecisionAnswer<C extends string = string> {
+  choice: C | null;
+  confidence: number;
+  alternatives: DecisionAlternative<C>[];
+  abstain: boolean;
+  reason_code: string | null;
 }
 
 export interface Decision<C extends string = string> {
   id: string;
+  object: string;
   task: string;
-  choice: C | null;
-  confidence: number;
-  reason_code: string | null;
-  metadata?: Record<string, unknown>;
+  definition_hash: string;
+  /** How much the caller may do with the answer. */
+  band: 'silent' | 'suggest' | 'act';
+  answers: Record<string, DecisionAnswer>;
+  /** This and the fields below mirror the only answer of a single-question task. */
+  choice?: C | null;
+  confidence?: number;
+  alternatives?: DecisionAlternative<C>[];
+  abstain?: boolean;
+  reason_code?: string | null;
+  model_version: string;
+}
+
+export interface DecisionFeedback {
+  outcome: 'accepted' | 'rejected' | 'corrected' | 'undone';
+  /** Required when `outcome` is `corrected`. */
+  correctedChoice?: string;
+  /** Lowercase snake_case, at most 64 characters. */
+  noteCode?: string;
+}
+
+/** A client-owned task as `PUT /decisions/tasks` takes it; the server validates the definition. */
+export interface DecisionTaskDefinition {
+  id: string;
+  [key: string]: unknown;
 }
 
 export interface DecisionTaskInfo {
   id: string;
-  description?: string;
-  version?: string;
+  definition_hash: string;
+  description: string;
+  scope: 'builtin' | 'client';
+  questions: string[];
+  [key: string]: unknown;
 }
 
 export interface DecisionTasksResponse {
-  tasks: DecisionTaskInfo[];
+  object: string;
+  data: DecisionTaskInfo[];
 }
 
 export type JobType = 'ocr' | 'extract' | 'asr' | 'tts' | 'embed' | 'llm';
@@ -909,7 +959,13 @@ export interface AloreClient {
       req: DecisionRequest<C>,
       opts?: AloreWriteOptions,
     ): Promise<Decision<C>>;
-    feedback(id: string, correctChoice: string, opts?: AloreWriteOptions): Promise<void>;
+    feedback(id: string, feedback: DecisionFeedback, opts?: AloreWriteOptions): Promise<void>;
+    /** Create or replace a task owned by this client. */
+    registerTask(
+      task: DecisionTaskDefinition,
+      opts?: AloreRequestOptions,
+    ): Promise<DecisionTaskInfo>;
+    deleteTask(taskId: string, opts?: AloreRequestOptions): Promise<void>;
     tasks(opts?: AloreRequestOptions): Promise<DecisionTasksResponse>;
   };
   jobs: {

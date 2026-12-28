@@ -27,6 +27,7 @@ import {
   wrapOpenAIWithAlore,
 } from './transport.js';
 import {
+  decodeSearchResponse,
   replayResponseEvents,
   searchVectorStorePage,
   searchVectorStorePages,
@@ -44,7 +45,10 @@ import {
   buildTenancyHeaders,
   type ConversationForkRequest,
   type Decision,
+  type DecisionFeedback,
   type DecisionRequest,
+  type DecisionTaskDefinition,
+  type DecisionTaskInfo,
   type DecisionTasksResponse,
   type EphemeralResponse,
   type FileFromUrlOptions,
@@ -82,14 +86,11 @@ import {
 
 export { assertAloreMeta, getMetaCacheEpoch, resetMetaCache };
 
-/** Check whether a negotiated feature name (with optional `@rev`) is enabled in an `AloreMeta` response. */
+/** Check whether a negotiated feature name (with an optional minimum `@rev`) is enabled in an `AloreMeta` response. */
 export function hasFeature(meta: AloreMeta, feature: string): boolean {
-  if (meta.features.includes(feature)) return true;
-  const at = feature.indexOf('@');
-  if (at > 0) {
-    return meta.features.includes(feature.slice(0, at));
-  }
-  return false;
+  const [name = '', revision = '1'] = feature.split('@');
+  const served = Object.hasOwn(meta.features, name) ? meta.features[name] : undefined;
+  return served !== undefined && served >= Number(revision);
 }
 
 export function normalizeBaseURL(raw: string): string {
@@ -435,12 +436,13 @@ export function aloreClient(cfg: AloreClientConfig, tenancy: TenancyContext): Al
     },
 
     async search(req: SearchRequest, opts?: AloreRequestOptions): Promise<SearchResponse> {
-      return transport.requestJson<SearchResponse>('/search', {
+      const raw = await transport.requestJson<unknown>('/search', {
         method: 'POST',
         body: req,
         ...opts,
         requireFeatures: mergeRequiredFeatures(['search.aggregate@1'], opts?.requireFeatures),
       });
+      return decodeSearchResponse(raw);
     },
 
     async ocr(req: OcrRequest, opts?: AloreWriteOptions): Promise<OcrResponse> {
@@ -655,10 +657,18 @@ export function aloreClient(cfg: AloreClientConfig, tenancy: TenancyContext): Al
         });
       },
 
-      async feedback(id: string, correctChoice: string, opts?: AloreWriteOptions): Promise<void> {
+      async feedback(
+        id: string,
+        feedback: DecisionFeedback,
+        opts?: AloreWriteOptions,
+      ): Promise<void> {
         await transport.requestVoid(`/decisions/${encodeURIComponent(id)}/feedback`, {
           method: 'POST',
-          body: { correct_choice: correctChoice },
+          body: {
+            outcome: feedback.outcome,
+            corrected_choice: feedback.correctedChoice,
+            note_code: feedback.noteCode,
+          },
           ...opts,
         });
       },
@@ -666,6 +676,24 @@ export function aloreClient(cfg: AloreClientConfig, tenancy: TenancyContext): Al
       async tasks(opts?: AloreRequestOptions): Promise<DecisionTasksResponse> {
         return transport.requestJson<DecisionTasksResponse>('/decisions/tasks', {
           method: 'GET',
+          ...opts,
+        });
+      },
+
+      async registerTask(
+        task: DecisionTaskDefinition,
+        opts?: AloreRequestOptions,
+      ): Promise<DecisionTaskInfo> {
+        return transport.requestJson<DecisionTaskInfo>('/decisions/tasks', {
+          method: 'PUT',
+          body: task,
+          ...opts,
+        });
+      },
+
+      async deleteTask(taskId: string, opts?: AloreRequestOptions): Promise<void> {
+        await transport.requestVoid(`/decisions/tasks/${encodeURIComponent(taskId)}`, {
+          method: 'DELETE',
           ...opts,
         });
       },
@@ -717,12 +745,12 @@ export function aloreClient(cfg: AloreClientConfig, tenancy: TenancyContext): Al
         cachedMeta.epoch === currentEpoch &&
         now < cachedMeta.expiresAt
       ) {
-        return { contract: cachedMeta.meta.contract, features: [...cachedMeta.meta.features] };
+        return { contract: cachedMeta.meta.contract, features: { ...cachedMeta.meta.features } };
       }
 
       if (!opts?.refresh && inflightMeta && inflightMeta.epoch === currentEpoch) {
         const resolved = await inflightMeta.promise;
-        return { contract: resolved.contract, features: [...resolved.features] };
+        return { contract: resolved.contract, features: { ...resolved.features } };
       }
 
       const requestEpoch = currentEpoch;
@@ -743,7 +771,7 @@ export function aloreClient(cfg: AloreClientConfig, tenancy: TenancyContext): Al
         }
         assertAloreMeta(res);
         assertCompatibleContract(res.contract, validated.minContract, validated.maxContract);
-        const snapshot: AloreMeta = { contract: res.contract, features: [...res.features] };
+        const snapshot: AloreMeta = { contract: res.contract, features: { ...res.features } };
 
         if (getMetaCacheEpoch() === requestEpoch) {
           const defaultExpiry = Date.now() + validated.metaCacheTtlMs;
@@ -767,7 +795,7 @@ export function aloreClient(cfg: AloreClientConfig, tenancy: TenancyContext): Al
 
       try {
         const snapshot = await fetchMeta;
-        return { contract: snapshot.contract, features: [...snapshot.features] };
+        return { contract: snapshot.contract, features: { ...snapshot.features } };
       } finally {
         if (inflightMeta?.promise === fetchMeta) {
           inflightMeta = null;

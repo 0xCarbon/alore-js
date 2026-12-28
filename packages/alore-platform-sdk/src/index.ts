@@ -1,6 +1,5 @@
 export { aloreClient, hasFeature, resetMetaCache } from './client.js';
 export {
-  adaptLegacyFromUrlError,
   AloreConflictError,
   AloreContractVersionError,
   AloreInvalidRequestError,
@@ -13,6 +12,7 @@ export {
   AloreUnavailableError,
   AloreUnsupportedMediaTypeError,
   AloreWebhookVerificationError,
+  errorFromPlainResponse,
   getHeaderValue,
   isAloreProblem,
   parseRetryAfterMs,
@@ -138,7 +138,12 @@ export {
   type ResolveFileFn,
   type ResumableUploadHandle,
   type ResumableUploadOptions,
+  type DecisionAlternative,
+  type DecisionAnswer,
+  type DecisionFeedback,
+  type DecisionTaskDefinition,
   type SearchHit,
+  type SearchSource,
   type SearchRequest,
   type SearchResponse,
   type SSEFrame,

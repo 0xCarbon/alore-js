@@ -38,7 +38,7 @@ test('published dist entrypoints and declarations exist for all subpaths', async
     'assertIdempotencyKey',
     'problemToError',
     'isAloreProblem',
-    'adaptLegacyFromUrlError',
+    'errorFromPlainResponse',
     'compareSemver',
     'assertCompatibleContract',
     'classifyRetryPolicy',

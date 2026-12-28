@@ -31,10 +31,13 @@ export function assertAloreMeta(value: unknown): asserts value is AloreMeta {
   if (typeof record.contract !== 'string' || !isValidSemver(record.contract)) {
     throw new TypeError(`Invalid GET /meta contract semver: ${String(record.contract)}`);
   }
+  const { features } = record;
   if (
-    !Array.isArray(record.features) ||
-    record.features.some((f) => typeof f !== 'string' || f.length === 0)
+    typeof features !== 'object' ||
+    features === null ||
+    Array.isArray(features) ||
+    Object.values(features).some((revision) => !Number.isInteger(revision) || revision < 1)
   ) {
-    throw new TypeError('Invalid GET /meta features: expected array of non-empty strings');
+    throw new TypeError('Invalid GET /meta features: expected an object of feature revisions');
   }
 }

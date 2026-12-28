@@ -460,7 +460,7 @@ actions:
           summary: Read the contract version and features
           tags:
             - x-alore
-          x-status: planned
+          x-status: live
           responses:
             '200':
               description: Contract version and negotiated features.
@@ -555,7 +555,7 @@ actions:
           summary: Inspect an upload session and its received parts for resume/reconciliation
           tags:
             - x-alore
-          x-status: planned
+          x-status: live
           parameters:
             - name: upload_id
               in: path
@@ -571,13 +571,31 @@ actions:
                     $ref: '#/components/schemas/AloreUploadSession'
             default:
               $ref: '#/components/responses/AloreProblem'
+      /uploads/{upload_id}/claim:
+        post:
+          operationId: alore_post_uploads_upload_id_claim
+          summary: Complete an upload by proving possession of bytes the organization already stored
+          tags:
+            - x-alore
+          x-status: live
+          parameters:
+            - name: upload_id
+              in: path
+              required: true
+              schema:
+                type: string
+          responses:
+            '200':
+              description: Success. The body schema is added by a later contract release.
+            default:
+              $ref: '#/components/responses/AloreProblem'
       /responses/{id}/events:
         get:
           operationId: alore_get_responses_id_events
           summary: Replay retained SSE turn events after a Last-Event-ID cursor
           tags:
             - x-alore
-          x-status: planned
+          x-status: live
           parameters:
             - name: id
               in: path
@@ -627,11 +645,13 @@ actions:
       /search:
         post:
           operationId: alore_post_search
-          summary: Planned vector-stores route
+          summary: Search several vector stores as one ranked page
           tags:
             - x-alore
-          x-status: planned
+          x-status: live
           responses:
+            '200':
+              description: Success. The body schema is added by a later contract release.
             default:
               $ref: '#/components/responses/AloreProblem'
       /conversations/{conversation_id}/vector_stores:
@@ -800,6 +820,53 @@ actions:
           tags:
             - x-alore
           x-status: live
+          responses:
+            '200':
+              description: Success. The body schema is added by a later contract release.
+            default:
+              $ref: '#/components/responses/AloreProblem'
+        put:
+          operationId: alore_put_decisions_tasks
+          summary: Create or replace a decision task owned by the client
+          tags:
+            - x-alore
+          x-status: live
+          responses:
+            '200':
+              description: Success. The body schema is added by a later contract release.
+            default:
+              $ref: '#/components/responses/AloreProblem'
+      /decisions/tasks/{task_id}:
+        delete:
+          operationId: alore_delete_decisions_tasks_task_id
+          summary: Delete a decision task owned by the client
+          tags:
+            - x-alore
+          x-status: live
+          parameters:
+            - name: task_id
+              in: path
+              required: true
+              schema:
+                type: string
+          responses:
+            '200':
+              description: Success. The body schema is added by a later contract release.
+            default:
+              $ref: '#/components/responses/AloreProblem'
+      /conversations/{conversation_id}/persist:
+        post:
+          operationId: alore_post_conversations_conversation_id_persist
+          summary: Append a stored read-only response to a conversation
+          tags:
+            - x-alore
+          x-status: live
+          parameters:
+            - name: conversation_id
+              in: path
+              required: true
+              schema:
+                type: string
           responses:
             '200':
               description: Success. The body schema is added by a later contract release.

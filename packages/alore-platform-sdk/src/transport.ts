@@ -1,9 +1,9 @@
 import type OpenAI from 'openai';
 
 import {
-  adaptLegacyFromUrlError,
   AloreProblemError,
   AloreProtocolError,
+  errorFromPlainResponse,
   isAloreProblem,
   parseRetryAfterMs,
   problemToError,
@@ -287,7 +287,6 @@ export function createAloreTransport(cfg: TransportConfig): AloreTransport {
 
   async function mapErrorResponse(
     response: Response,
-    relativePath: string,
   ): Promise<{ error: AloreProblemError | null; bodyText: string }> {
     const bodyText = await response.text();
     let parsed: unknown = null;
@@ -306,17 +305,6 @@ export function createAloreTransport(cfg: TransportConfig): AloreTransport {
         cfg.onFeatureUnsupported?.();
       }
       return { error: problemToError(parsed, response.headers), bodyText };
-    }
-    if (relativePath === '/files/from_url') {
-      const legacy = adaptLegacyFromUrlError(
-        response.status,
-        parsed,
-        response.headers,
-        relativePath,
-      );
-      if (legacy) {
-        return { error: legacy, bodyText };
-      }
     }
     return { error: null, bodyText };
   }
@@ -472,7 +460,7 @@ export function createAloreTransport(cfg: TransportConfig): AloreTransport {
           await response.arrayBuffer().catch(() => {});
           shouldRetry = true;
         } else {
-          const { error, bodyText } = await mapErrorResponse(response, relativePath);
+          const { error, bodyText } = await mapErrorResponse(response);
           if (error && control.throwOnAloreProblem) {
             throw error;
           }
@@ -599,10 +587,7 @@ export function createAloreTransport(cfg: TransportConfig): AloreTransport {
 
     if (!response.ok) {
       const text = await response.text().catch(() => '');
-      throw new AloreProtocolError(
-        `http_${response.status}`,
-        `Unexpected HTTP ${response.status} response from ${method} ${path}: ${text.slice(0, 200)}`,
-      );
+      throw errorFromPlainResponse(response.status, text, response.headers, path);
     }
 
     return response;
