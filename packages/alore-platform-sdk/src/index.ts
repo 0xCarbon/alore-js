@@ -27,7 +27,6 @@ export {
   DEFAULT_UPLOAD_PART_BYTES,
   projectFileReadiness,
   projectFileStatus,
-  redeemUploadGrant,
 } from './files.js';
 export {
   assertIdempotencyKey,
@@ -130,6 +129,8 @@ export {
   type OcrRequest,
   type OcrResponse,
   type PersistedResponse,
+  type BrowserUploadRequest,
+  type BrowserUploadSession,
   type CitationSourceKind,
   type RangeUploadSource,
   type RawFileCitationAnnotation,

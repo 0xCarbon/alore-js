@@ -755,3 +755,10 @@ routes:
       family: conversations,
       upstream_openai: false,
     }
+  - {
+      method: POST,
+      path: '/ai/v1/uploads/{upload_id}/token',
+      class: x-alore-live,
+      family: files,
+      upstream_openai: false,
+    }

@@ -4,8 +4,10 @@ import { base64DecodeStrict, sha256Hex, utf8DecodeFatal } from './crypto.js';
 import { AloreProtocolError } from './errors.js';
 import {
   buildFilePagesPath,
+  createBrowserUploadSession,
   fetchFileReadiness,
   inspectUploadSession,
+  issueUploadToken,
   parseFilePagesResponse,
   parseFileTextResponse,
   prepareFileFromUrlRequest,
@@ -42,6 +44,8 @@ import {
   type AloreMetaOptions,
   type AloreRequestOptions,
   type AloreWriteOptions,
+  type BrowserUploadRequest,
+  type BrowserUploadSession,
   buildTenancyHeaders,
   type ConversationForkRequest,
   type Decision,
@@ -411,6 +415,17 @@ export function aloreClient(cfg: AloreClientConfig, tenancy: TenancyContext): Al
     uploads: {
       async inspect(uploadId: string, opts?: AloreRequestOptions): Promise<UploadSession> {
         return inspectUploadSession(transport, uploadId, opts);
+      },
+
+      createForBrowser(
+        req: BrowserUploadRequest,
+        opts?: AloreWriteOptions,
+      ): Promise<BrowserUploadSession> {
+        return createBrowserUploadSession(transport, req, opts);
+      },
+
+      issueToken(uploadId: string, opts?: AloreRequestOptions): Promise<BrowserUploadSession> {
+        return issueUploadToken(transport, uploadId, opts);
       },
 
       upload(source: UploadSource, opts: ResumableUploadOptions): ResumableUploadHandle {

@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AloreUploadToken",
+  "description": "Response of POST /uploads/{upload_id}/token: a bearer token that inspects, sends, completes or cancels this upload only.",
+  "type": "object",
+  "required": ["object", "upload_id", "upload_token", "expires_at", "part_size_bytes"],
+  "additionalProperties": false,
+  "properties": {
+    "object": {
+      "type": "string",
+      "enum": ["upload.token"]
+    },
+    "upload_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "upload_token": {
+      "type": "string",
+      "minLength": 1
+    },
+    "expires_at": {
+      "description": "Unix seconds.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "part_size_bytes": {
+      "description": "Size of every part but the last.",
+      "type": "integer",
+      "minimum": 1
+    }
+  }
+}

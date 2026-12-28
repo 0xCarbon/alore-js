@@ -31,7 +31,7 @@ test('routes/served.yaml has no duplicates and classifies every route of the Alo
     count(routes.served, (r) => r.class),
     {
       openai: 37,
-      'x-alore-live': 28,
+      'x-alore-live': 29,
       'legacy-replaced': 3,
       'legacy-kept': 25,
       stub: 17,
@@ -81,7 +81,7 @@ test('x-status counts match the class counts', () => {
   const served = routes.served.map(find);
   assert.deepEqual(
     count(served, (op) => op['x-status']),
-    { live: 90, stub: 17, 'legacy-replaced': 3 },
+    { live: 91, stub: 17, 'legacy-replaced': 3 },
   );
   assert.equal(
     routes.served.filter((r) => r.class === 'legacy-kept' && find(r)['x-status'] === 'live').length,

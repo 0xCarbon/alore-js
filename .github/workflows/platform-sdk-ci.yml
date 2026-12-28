@@ -69,7 +69,7 @@ jobs:
             import * as webhooks from '@alore/platform-sdk/webhooks';
             import * as worker from '@alore/platform-sdk/worker';
             assert.equal(typeof root.aloreClient, 'function');
-            assert.equal(typeof browser.aloreBrowserClient, 'function');
+            assert.equal(typeof browser.uploadFromBrowser, 'function');
             assert.equal('aloreClient' in browser, false);
             assert.equal('verifyWebhook' in browser, false);
             assert.equal(typeof webhooks.verifyWebhook, 'function');
