@@ -1,0 +1,10 @@
+{
+  "schema": "response-x-alore.schema.json",
+  "valid": true,
+  "instance": {
+    "x_alore": {
+      "verification": "shadow",
+      "compaction_threshold": 0.5
+    }
+  }
+}

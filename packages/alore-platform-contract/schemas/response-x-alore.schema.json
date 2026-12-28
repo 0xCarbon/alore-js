@@ -58,12 +58,21 @@
         },
         "max_wait_ms": { "type": "integer", "minimum": 0 },
         "require_retrieval": {
-          "type": "string",
-          "enum": ["first_step"]
+          "anyOf": [{ "type": "boolean" }, { "type": "string", "enum": ["first_step"] }]
         },
-        "verification": { "type": "object" },
+        "verification": {
+          "anyOf": [{ "type": "string", "enum": ["off", "shadow", "inline"] }, { "type": "object" }]
+        },
         "privacy": { "type": "object" },
-        "history": { "type": "string", "enum": ["read_only"] },
+        "history": { "type": "string", "enum": ["append", "read_only"] },
+        "stateless": { "type": "boolean" },
+        "compact": { "type": "boolean" },
+        "compaction_threshold": {
+          "anyOf": [
+            { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+            { "type": "string", "enum": ["off"] }
+          ]
+        },
         "base_item_id": { "type": "string", "minLength": 1 }
       }
     }

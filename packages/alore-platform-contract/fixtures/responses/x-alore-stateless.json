@@ -1,0 +1,14 @@
+{
+  "schema": "response-x-alore.schema.json",
+  "valid": true,
+  "instance": {
+    "x_alore": {
+      "stateless": true,
+      "compact": true,
+      "compaction_threshold": "off",
+      "verification": "off",
+      "require_retrieval": true,
+      "history": "append"
+    }
+  }
+}

@@ -418,6 +418,7 @@ export type {
   AssistantsAnswerRerankStatus,
   CitationFileRef,
   CitationOffsetUnit,
+  CitationSourceKind,
   DataClass,
   FilePageEntry,
   FilePagesQuery,

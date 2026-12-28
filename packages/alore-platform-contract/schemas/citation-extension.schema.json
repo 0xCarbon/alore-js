@@ -1,9 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "AloreCitationExtension",
-  "description": "Responses file_citation.x_alore payload carrying explicit offset_unit and 1-based pages[].",
+  "description": "Responses file_citation.x_alore payload: an explicit offset_unit, and 1-based pages[] when the source has pages.",
   "type": "object",
-  "required": ["offset_unit", "start_index", "end_index", "pages", "file_id"],
+  "required": ["offset_unit", "start_index", "end_index"],
   "additionalProperties": false,
   "properties": {
     "offset_unit": {
@@ -19,6 +19,16 @@
       "items": { "type": "integer", "minimum": 1 }
     },
     "file_id": { "type": "string", "minLength": 1 },
+    "source_id": {
+      "description": "The cited source, a key into the response's x_alore.citations[].",
+      "type": "string",
+      "minLength": 1
+    },
+    "kind": { "type": "string", "enum": ["file", "jurisprudence", "law", "tool"] },
+    "label": { "type": "string" },
+    "locator": { "type": "string" },
+    "cited_text": { "type": "string" },
+    "grounding": { "type": "object" },
     "vector_store_id": { "type": "string", "minLength": 1 },
     "occurrence_id": { "type": "string", "minLength": 1 },
     "layout_id": { "type": "string", "minLength": 1 },

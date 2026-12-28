@@ -129,6 +129,8 @@ export {
   type OcrPage,
   type OcrRequest,
   type OcrResponse,
+  type PersistedResponse,
+  type CitationSourceKind,
   type RangeUploadSource,
   type RawFileCitationAnnotation,
   type ReadOnlyEphemeralRequest,
